@@ -299,7 +299,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const ggml_
         static const bool sm52_wpr_enabled = []() {
             const char * v = std::getenv("GGML_CUDA_SM52_WPR");
             if (!v || v[0] == '\0') {
-                return false;
+                return true;  // default: auto
             }
             if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) {
                 return true;

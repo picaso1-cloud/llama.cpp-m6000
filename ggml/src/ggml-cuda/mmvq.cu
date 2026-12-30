@@ -1271,7 +1271,7 @@ static inline bool get_sm52_wpr_moe() {
 static inline int get_sm52_wpr_mode() {
     static const int mode = []() {
         const char * v = getenv("GGML_CUDA_SM52_WPR");
-        if (!v || v[0] == '\0') return 0;
+        if (!v || v[0] == '\0') return 99;  // default: auto
         if (strcmp(v, "auto") == 0 || strcmp(v, "AUTO") == 0) return 99;
         return atoi(v);
     }();

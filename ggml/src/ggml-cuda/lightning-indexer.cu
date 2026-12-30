@@ -520,7 +520,8 @@ static __global__ void lightning_indexer_kernel_tile(
 static bool lightning_indexer_t4_enabled() {
     static const bool enabled = [] {
         const char * e = getenv("GGML_CUDA_SM52_INDEXER_T4");
-        return e != nullptr && atoi(e) != 0;
+        if (!e || e[0] == '\0') return true;  // default: on
+        return atoi(e) != 0;
     }();
     return enabled;
 }
