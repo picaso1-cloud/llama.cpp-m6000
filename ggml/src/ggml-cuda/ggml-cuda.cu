@@ -31,6 +31,7 @@
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/q8-1-cache.cuh"
 #include "ggml-cuda/planar-q6k.cuh"
+#include "ggml-cuda/vhead-sm52.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
@@ -1944,6 +1945,7 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_cuda_planar_invalidate_buffer(buffer);
+    ggml_cuda_sm52_vhead_invalidate_buffer(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     delete ctx;
 }
@@ -1984,6 +1986,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_planar_invalidate_range(buffer, (const char *) tensor->data + offset, size, ctx->device, cudaStreamPerThread);
+    ggml_cuda_sm52_vhead_invalidate_range(buffer, (const char *) tensor->data + offset, size);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1993,6 +1996,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_planar_invalidate_range(buffer, (const char *) tensor->data + offset, size, ctx->device, cudaStreamPerThread);
+    ggml_cuda_sm52_vhead_invalidate_range(buffer, (const char *) tensor->data + offset, size);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -2015,6 +2019,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_cuda_set_device(ctx->device);
     const size_t span = n_copies > 0 ? (n_copies - 1) * stride_tensor + size : 0;
     ggml_cuda_planar_invalidate_range(buffer, (const char *) tensor->data + offset, span, ctx->device, cudaStreamPerThread);
+    ggml_cuda_sm52_vhead_invalidate_range(buffer, (const char *) tensor->data + offset, span);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -4504,7 +4509,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                const int vhead_req_k = (node->op == GGML_OP_MUL_MAT && node->ne[0] >= 65536)
+                    ? ggml_cuda_sm52_vhead_inspect_cgraph(cgraph, i)
+                    : 0;
+                if (vhead_req_k > 0) {
+                    ggml_cuda_sm52_vhead_set_hint(node, vhead_req_k);
+                }
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (vhead_req_k > 0) {
+                    ggml_cuda_sm52_vhead_set_hint(nullptr, 0);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }

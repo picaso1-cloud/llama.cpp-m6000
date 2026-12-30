@@ -4,6 +4,7 @@
 #include "vecdotq.cuh"
 #include "q8-1-cache.cuh"
 #include "planar-q6k.cuh"
+#include "vhead-sm52.cuh"
 
 #include <cstdint>
 #include <type_traits>
@@ -4240,6 +4241,13 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+    if (!ids && !fusion &&
+        ggml_cuda_sm52_vhead_try_launch(
+            ctx, src0, src1_q8_1_ptr, dst, dst_d,
+            ncols_dst, nchannels_dst, ne3, stride_col_y, stride_col_dst, stream)) {
+        return;
+    }
 
     if (!ids && !fusion && src0->type == GGML_TYPE_Q6_K &&
         ne02 == 1 && ne03 == 1 &&
