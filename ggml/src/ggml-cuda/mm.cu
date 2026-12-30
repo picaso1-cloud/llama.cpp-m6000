@@ -259,7 +259,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     beta,   dst_ptr, cu_data_type,   ldc,
                     cu_compute_type,
                     ggml_cublas_algo));
-    } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
+    } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2 && cc >= GGML_CUDA_CC_VOLTA) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
         const int64_t smb = ne12 == 1 ? s13 : s12;
@@ -275,7 +275,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 ne12*ne13,
                 cu_compute_type,
                 ggml_cublas_algo));
-    } else if (r2 == 1 && ne03 == 1 && ne02 > 1 && is_src0_cont_2 && is_src1_cont_2) {
+    } else if (r2 == 1 && ne03 == 1 && ne02 > 1 && is_src0_cont_2 && is_src1_cont_2 && cc >= GGML_CUDA_CC_VOLTA) {
         // src0 is broadcast across dim 3 only and src0, src1 are contiguous across dim 2
         // use one cublasGemmStridedBatchedEx per dim 3 index
         const int64_t stride_c = nbd2 / ggml_type_size(dst->type);
@@ -303,7 +303,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
             ((uintptr_t) src1_ptr % 16 == 0) && (ne12 == 1 || nb12_eff % 16 == 0) && (ne13 == 1 || nb13_eff % 16 == 0) &&
             ((uintptr_t)  dst_ptr % 16 == 0) && (ne12 == 1 || nbd2     % 16 == 0) && (ne13 == 1 || nbd3     % 16 == 0);
 
-        if (batched_ptrs_aligned) {
+        if (batched_ptrs_aligned && cc >= GGML_CUDA_CC_VOLTA) {
             // use cublasGemmBatchedEx
             const int64_t ne23 = ne12*ne13;
 
