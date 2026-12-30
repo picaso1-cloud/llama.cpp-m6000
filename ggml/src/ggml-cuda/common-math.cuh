@@ -61,9 +61,30 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
     return __dp4a(a, b, c);
 #else // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 520 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // [maxwell-sm52-opt] sm_52 has no DP4A: 2x PRMT sign-extends 4x int8 -> 2 packed s16x2,
+    // then 2x mad.wide.s16 (XMAD on sm_52). Ported from average-user-887/llamaxwell-35 (sm52-xmad.cuh).
+    uint32_t alo, ahi, blo, bhi;
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(alo) : "r"((uint32_t) a));
+    asm("prmt.b32 %0, %1, 0, 0xb3a2;" : "=r"(ahi) : "r"((uint32_t) a));
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(blo) : "r"((uint32_t) b));
+    asm("prmt.b32 %0, %1, 0, 0xb3a2;" : "=r"(bhi) : "r"((uint32_t) b));
+    asm("{ .reg .b16 a0, a1, b0, b1;\n"
+        "mov.b32 {a0, a1}, %1;\n"
+        "mov.b32 {b0, b1}, %2;\n"
+        "mad.wide.s16 %0, a0, b0, %0;\n"
+        "mad.wide.s16 %0, a1, b1, %0;\n"
+        "mov.b32 {a0, a1}, %3;\n"
+        "mov.b32 {b0, b1}, %4;\n"
+        "mad.wide.s16 %0, a0, b0, %0;\n"
+        "mad.wide.s16 %0, a1, b1, %0;\n}"
+        : "+r"(c) : "r"(alo), "r"(blo), "r"(ahi), "r"(bhi));
+    return c;
+#else
     const int8_t * a8 = (const int8_t *) &a;
     const int8_t * b8 = (const int8_t *) &b;
     return c + a8[0]*b8[0] + a8[1]*b8[1] + a8[2]*b8[2] + a8[3]*b8[3];
+#endif
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
 
 #endif // defined(GGML_USE_HIP)

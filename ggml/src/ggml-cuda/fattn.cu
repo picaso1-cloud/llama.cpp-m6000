@@ -1067,9 +1067,22 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
     }
 
-    // without a bias only the MMA and vec kernels read K/V through kv_rows
+    // without a bias only the MMA, vec and (on Maxwell, env-gated) tile kernels read K/V through kv_rows
     if (kv_rows) {
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
+            // Maxwell fallback: tile kernel reads K/V through kv_rows for qwen4exp QSA row lists (env-gated)
+            float logit_softcap = 0.0f;
+            memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+            static const bool maxwell_fa_kvrows = []() {
+                const char * s = getenv("GGML_CUDA_MAXWELL_FA_KVROWS");
+                return s == nullptr || s[0] == '\0' || strcmp(s, "0") != 0;
+            }();
+            if (maxwell_fa_kvrows && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == 520 && mask && mask->ne[2] == 1 && mask->ne[1] >= Q->ne[1] &&
+                    gqa_ratio == 8 && max_bias == 0.0f && logit_softcap == 0.0f &&
+                    K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+                    K->ne[0] == 256 && V->ne[0] == 256 && n_kv % FATTN_KQ_STRIDE == 0) {
+                return BEST_FATTN_KERNEL_TILE;
+            }
             return BEST_FATTN_KERNEL_NONE;
         }
         float logit_softcap = 0.0f;

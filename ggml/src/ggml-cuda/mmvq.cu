@@ -907,9 +907,16 @@ static void ggml_cuda_mmvq_group_launch(
         const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
         // x, dst and their strides come from args, a group has no ids, fusion, channels or samples
         const uint3 one = init_fastdiv_values(1);
+        // [maxwell-sm52-opt] grouped MMVQ is Volta+ only: do not instantiate the dead < Volta stub
+        // of ggml_cuda_mmvq_kernel<..., ggml_cuda_mmvq_group_args> in the sm_52 device pass
+        // (that stub carried a 40-byte stack frame with 5 STL spills).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
         ggml_cuda_kernel_launch(ggml_cuda_mmvq_kernel<type, c_ncols_dst, false, k_mode, ggml_cuda_mmvq_group_args>, launch_params,
             nullptr, vy, nullptr, ggml_cuda_mm_fusion_args_device{}, nullptr, GGML_TYPE_F32, (uint32_t) ncols_x, 0u, one, 0u, (uint32_t) stride_col_y, 0u,
             one, 0u, 0u, 0u, one, 0u, 0u, 0u, 0u, args);
+#else
+        GGML_UNUSED(launch_params);
+#endif
     } else {
         GGML_UNUSED_VARS(args, vy, ncols_x, stride_col_y, cc, warp_size, stream);
         GGML_ABORT("unsupported MMVQ group config");
