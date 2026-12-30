@@ -1,23 +1,25 @@
 // MIT License
-// Clean-room Maxwell sm_52 2-Stage Exact Cauchy-Schwarz Bit-Plane Vocabulary Output Head (FAST_VHEAD).
+// Clean-room Maxwell sm_52 2-Stage Exact Cauchy-Schwarz Bit-Plane Vocabulary Output Head (FAST_VHEAD v7.1).
 //
 // Stage 0 (1-time lazy build):
 //   Extracts a warp-coalesced 4-bit signed approximation (stored as unsigned nibbles n = h + 8 in [0..15]
-//   with per-32-weight fp16 scale alpha) plus G=16 per-group upward-rounded fp16 Cauchy-Schwarz residual
-//   L2 norms rho[r][g] = ceil_fp16(1.005 * ||W_g - W_hat_g||_2 + 1e-4 * ||W_g||_2 + 1e-6).
+//   with per-32-weight fp16 scale alpha) plus per-32-weight upward-rounded fp16 Cauchy-Schwarz residual
+//   L2 norms rho[r][b32] = ceil_fp16(1.005 * ||W_b - W_hat_b||_2 + 1e-4 * ||W_b||_2 + 1e-7).
+//   Per-32-block radii isolate LLM output_norm outlier channels (2x tighter than 128-dim groups).
 //
-// Stage 1 (Coarse 4-bit VMAD + Exact Cauchy-Schwarz Upper Bound):
+// Stage 1 (Coarse 4-bit VMAD + Exact Per-32-Block Cauchy-Schwarz Upper Bound):
 //   1 thread = 1 row within 32-row coalesced warp tiles (zero warp-shuffle dot reductions, 128-byte
 //   coalesced __ldg transactions). Uses VMAD.S8.S8 (ggml_cuda_dp4a) against pre-quantized block_q8_1
-//   activations, writes exact upper bound ub(r, c) = approx(r, c) + sum_g rho(r, g) * ||Y_g(c)||_2,
+//   activations, writes exact upper bound ub(r, c) = approx(r, c) + sum_b rho(r, b) * ||Y_b(c)||_2,
 //   initializes dst(r, c) = -FLT_MAX, and records disjoint 16-row half-warp approximate seed winners.
 //
 // Stage 2 (Exact Seed Threshold + Survivor Compaction + Exact Q6_K/Q8_0 Recheck):
 //   Selects top M = max(16, 2*K) distinct seed rows per column, evaluates their exact Q6_K/Q8_0 dot
-//   products to establish a 100% sound lower bound thresh[c] = exact_(K), compacts all rows with
-//   ub(r, c) >= thresh[c] (~0.01%..0.08% of 248,320 rows), and overwrites dst(r, c) with the 0-ULP
-//   bit-exact MMVQ logit for every surviving row. All launches use fixed grids and zero host sync,
-//   making the entire pipeline 100% CUDA Graph capturable.
+//   products (also writing those exact seed logits directly to dst) to establish a 100% sound lower
+//   bound thresh[c] = exact_(K), compacts all rows with ub(r, c) >= thresh[c], and overwrites dst(r, c)
+//   with the 0-ULP bit-exact MMVQ logit for every surviving row (automatically switching to sequential
+//   L2-ordered scanning if n_surv > nrows/8 on high-entropy tokens). Fixed grids + zero host sync make
+//   the entire pipeline 100% CUDA Graph capturable.
 
 #include "vhead-sm52.cuh"
 #include "planar-q6k.cuh"
@@ -31,6 +33,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -42,7 +45,6 @@ constexpr int SM52_VHEAD_MAX_NB32    = SM52_VHEAD_MAX_NCOLS_X / 32; // 256
 constexpr int SM52_VHEAD_MAX_COLS    = 4;
 constexpr int SM52_VHEAD_MAX_TOPK    = 64;
 constexpr int SM52_VHEAD_MAX_SEEDS   = 128;
-constexpr int SM52_VHEAD_GROUPS      = 16;
 constexpr size_t SM52_VHEAD_MIN_FREE_VRAM = 1024ULL * 1024ULL * 1024ULL; // 1 GiB OOM guard
 
 struct sm52_vhead_seed_pair {
@@ -61,7 +63,7 @@ struct sm52_vhead_entry {
     int32_t               ntiles  = 0;
     uint32_t *            d_q4     = nullptr; // [ntiles][nb32][4][32]
     half2 *               d_alpha2 = nullptr; // [ntiles][nb32/2][32]
-    half2 *               d_rho2   = nullptr; // [ntiles][8][32]
+    half2 *               d_rho2   = nullptr; // [ntiles][nb32/2][32] (v7.1: per-32-block residual L2 norm!)
     size_t                bytes    = 0;
 
     void free_device() {
@@ -85,16 +87,15 @@ struct sm52_vhead_entry {
 };
 
 struct sm52_vhead_workspace {
-    int                   device    = -1;
-    int32_t               max_nrows = 0;
-    float2 *              d_y_ds      = nullptr; // [4 * 256]
-    float *               d_y_gnorm   = nullptr; // [4 * 16]
-    float *               d_ub        = nullptr; // [4 * max_nrows]
+    int                    device    = -1;
+    int32_t                max_nrows = 0;
+    float4 *               d_y_stat    = nullptr; // [4 * 256]: (d8, -8*d8*sum_u, 1.002*||Y_b||_2, 0)
+    float *                d_ub        = nullptr; // [4 * max_nrows]
     sm52_vhead_seed_pair * d_seed_cand = nullptr; // [4 * max_nhalf]
-    int32_t *             d_top_seeds = nullptr; // [4 * 128]
-    float *               d_thresh    = nullptr; // [4]
-    int32_t *             d_surv_cnt  = nullptr; // [1]
-    uint32_t *            d_survivors = nullptr; // [max_nrows]
+    int32_t *              d_top_seeds = nullptr; // [4 * 128]
+    float *                d_thresh    = nullptr; // [4]
+    int32_t *              d_surv_cnt  = nullptr; // [1]
+    uint32_t *             d_survivors = nullptr; // [max_nrows]
 
     bool ensure(int dev, int32_t nrows_needed) {
         if (device == dev && max_nrows >= nrows_needed && d_ub != nullptr) {
@@ -112,8 +113,7 @@ struct sm52_vhead_workspace {
             return false;
         }
         const size_t need_b =
-            sizeof(float2) * SM52_VHEAD_MAX_COLS * SM52_VHEAD_MAX_NB32 +
-            sizeof(float)  * SM52_VHEAD_MAX_COLS * SM52_VHEAD_GROUPS +
+            sizeof(float4) * SM52_VHEAD_MAX_COLS * SM52_VHEAD_MAX_NB32 +
             sizeof(float)  * SM52_VHEAD_MAX_COLS * (size_t) cap_rows +
             sizeof(sm52_vhead_seed_pair) * SM52_VHEAD_MAX_COLS * (size_t) cap_nhalf +
             sizeof(int32_t) * SM52_VHEAD_MAX_COLS * SM52_VHEAD_MAX_SEEDS +
@@ -124,8 +124,7 @@ struct sm52_vhead_workspace {
             return false;
         }
 
-        if (cudaMalloc(&d_y_ds,      sizeof(float2) * SM52_VHEAD_MAX_COLS * SM52_VHEAD_MAX_NB32) != cudaSuccess ||
-            cudaMalloc(&d_y_gnorm,   sizeof(float)  * SM52_VHEAD_MAX_COLS * SM52_VHEAD_GROUPS) != cudaSuccess ||
+        if (cudaMalloc(&d_y_stat,    sizeof(float4) * SM52_VHEAD_MAX_COLS * SM52_VHEAD_MAX_NB32) != cudaSuccess ||
             cudaMalloc(&d_ub,        sizeof(float)  * SM52_VHEAD_MAX_COLS * (size_t) cap_rows) != cudaSuccess ||
             cudaMalloc(&d_seed_cand, sizeof(sm52_vhead_seed_pair) * SM52_VHEAD_MAX_COLS * (size_t) cap_nhalf) != cudaSuccess ||
             cudaMalloc(&d_top_seeds, sizeof(int32_t) * SM52_VHEAD_MAX_COLS * SM52_VHEAD_MAX_SEEDS) != cudaSuccess ||
@@ -150,8 +149,7 @@ struct sm52_vhead_workspace {
                 p = nullptr;
             }
         };
-        safe_free(d_y_ds);
-        safe_free(d_y_gnorm);
+        safe_free(d_y_stat);
         safe_free(d_ub);
         safe_free(d_seed_cand);
         safe_free(d_top_seeds);
@@ -199,10 +197,10 @@ __device__ __forceinline__ half sm52_f32_to_f16_ceil_pos(float v) {
 // Decode effective float weight w[idx] (idx in 0..255) from a single Q6_K block (planar or standard).
 __device__ __forceinline__ float sm52_decode_q6k_elem(
         const uint8_t * ql, const uint8_t * qh, const int8_t * sc, float d, int idx) {
-    const int half128   = idx >> 7;        // 0 or 1
-    const int in128     = idx & 127;       // 0..127
-    const int quarter32 = in128 >> 5;      // 0..3
-    const int in32      = in128 & 31;      // 0..31
+    const int half128   = idx >> 7;
+    const int in128     = idx & 127;
+    const int quarter32 = in128 >> 5;
+    const int in32      = in128 & 31;
     const uint8_t ql_b  = ql[half128 * 64 + (quarter32 & 1) * 32 + in32];
     const uint8_t ql_n  = (quarter32 >= 2) ? (ql_b >> 4) : (ql_b & 0x0Fu);
     const uint8_t qh_b  = qh[half128 * 32 + in32];
@@ -212,7 +210,7 @@ __device__ __forceinline__ float sm52_decode_q6k_elem(
     return d * (float) (scale * q6);
 }
 
-// Stage 0 builder: 1 warp (32 threads) = 1 tile of 32 rows (1 thread = 1 row -> 100% coalesced writes!).
+// Stage 0 builder (Q6_K): 1 warp = 1 tile of 32 rows; builds q4, alpha2, and per-32-block rho2.
 __launch_bounds__(64, 4)
 __global__ void sm52_vhead_build_q6k_kernel(
         const uint8_t * __restrict__ vx,
@@ -222,8 +220,8 @@ __global__ void sm52_vhead_build_q6k_kernel(
         int32_t ncols_x,
         int32_t nrows_x,
         int32_t is_planar) {
-    const int lane = threadIdx.x; // 0..31
-    const int tile = (int) blockIdx.x * (int) blockDim.y + (int) threadIdx.y;
+    const int lane   = threadIdx.x;
+    const int tile   = (int) blockIdx.x * (int) blockDim.y + (int) threadIdx.y;
     const int ntiles = (nrows_x + 31) >> 5;
     if (tile >= ntiles) {
         return;
@@ -232,7 +230,6 @@ __global__ void sm52_vhead_build_q6k_kernel(
     const bool valid = (row < nrows_x);
     const int nb_q6  = ncols_x / QK_K;
     const int nb32   = ncols_x / 32;
-    const int bpg    = nb32 / SM52_VHEAD_GROUPS; // blocks of 32 per Cauchy-Schwarz group
     const size_t row_bytes = (size_t) nb_q6 * sizeof(block_q6_K);
     const uint8_t * r = valid ? (vx + (size_t) row * row_bytes) : nullptr;
 
@@ -240,92 +237,85 @@ __global__ void sm52_vhead_build_q6k_kernel(
     const int sc_off = nb_q6 * 192;
     const int d_off  = nb_q6 * 208;
 
-    float rho_buf[SM52_VHEAD_GROUPS];
-
-    for (int g = 0; g < SM52_VHEAD_GROUPS; ++g) {
-        float err_sq = 0.0f;
-        float w_sq   = 0.0f;
-        for (int s = 0; s < bpg; s += 2) {
-            half a_pair[2];
-            #pragma unroll
-            for (int pair_i = 0; pair_i < 2; ++pair_i) {
-                const int b32 = g * bpg + s + pair_i;
-                float w[32];
-                float wmax = 0.0f;
-                if (valid) {
-                    const int b6     = b32 >> 3;
-                    const int sub32  = b32 & 7;
-                    const uint8_t * ql = nullptr;
-                    const uint8_t * qh = nullptr;
-                    const int8_t  * sc = nullptr;
-                    float df = 0.0f;
-                    if (is_planar) {
-                        ql = r + b6 * 128;
-                        qh = r + qh_off + b6 * 64;
-                        sc = (const int8_t *) (r + sc_off) + b6 * 16;
-                        half dh;
-                        memcpy(&dh, r + d_off + b6 * (int) sizeof(half), sizeof(half));
-                        df = __half2float(dh);
-                    } else {
-                        const block_q6_K * blk = ((const block_q6_K *) r) + b6;
-                        ql = blk->ql;
-                        qh = blk->qh;
-                        sc = blk->scales;
-                        half dh;
-                        memcpy(&dh, &blk->d, sizeof(half));
-                        df = __half2float(dh);
-                    }
-                    #pragma unroll
-                    for (int m = 0; m < 32; ++m) {
-                        const float v = sm52_decode_q6k_elem(ql, qh, sc, df, sub32 * 32 + m);
-                        w[m] = v;
-                        wmax = fmaxf(wmax, fabsf(v));
-                        w_sq = fmaf(v, v, w_sq);
-                    }
+    for (int b2 = 0; b2 < (nb32 >> 1); ++b2) {
+        half a_pair[2];
+        half r_pair[2];
+        #pragma unroll
+        for (int pair_i = 0; pair_i < 2; ++pair_i) {
+            const int b32 = (b2 << 1) + pair_i;
+            float w[32];
+            float wmax   = 0.0f;
+            float w_sq   = 0.0f;
+            float err_sq = 0.0f;
+            if (valid) {
+                const int b6    = b32 >> 3;
+                const int sub32 = b32 & 7;
+                const uint8_t * ql = nullptr;
+                const uint8_t * qh = nullptr;
+                const int8_t  * sc = nullptr;
+                float df = 0.0f;
+                if (is_planar) {
+                    ql = r + b6 * 128;
+                    qh = r + qh_off + b6 * 64;
+                    sc = (const int8_t *) (r + sc_off) + b6 * 16;
+                    half dh;
+                    memcpy(&dh, r + d_off + b6 * (int) sizeof(half), sizeof(half));
+                    df = __half2float(dh);
                 } else {
-                    #pragma unroll
-                    for (int m = 0; m < 32; ++m) {
-                        w[m] = 0.0f;
-                    }
+                    const block_q6_K * blk = ((const block_q6_K *) r) + b6;
+                    ql = blk->ql;
+                    qh = blk->qh;
+                    sc = blk->scales;
+                    half dh;
+                    memcpy(&dh, &blk->d, sizeof(half));
+                    df = __half2float(dh);
                 }
-
-                const half ah  = __float2half_rn(wmax * (1.0f / 7.5f));
-                const float af = __half2float(ah);
-                const float inv_a = (af > 0.0f) ? (1.0f / af) : 0.0f;
-                a_pair[pair_i] = ah;
-
-                uint8_t nib[32];
                 #pragma unroll
                 for (int m = 0; m < 32; ++m) {
-                    int h = (af > 0.0f) ? __float2int_rn(w[m] * inv_a) : 0;
-                    h = max(-8, min(7, h));
-                    nib[m] = (uint8_t) (h + 8);
-                    const float diff = w[m] - af * (float) h;
-                    err_sq = fmaf(diff, diff, err_sq);
+                    const float v = sm52_decode_q6k_elem(ql, qh, sc, df, sub32 * 32 + m);
+                    w[m] = v;
+                    wmax = fmaxf(wmax, fabsf(v));
+                    w_sq = fmaf(v, v, w_sq);
                 }
-
-                uint32_t * dst_q4 = d_q4 + (((size_t) tile * nb32 + b32) * 128) + lane;
+            } else {
                 #pragma unroll
-                for (int w4 = 0; w4 < 4; ++w4) {
-                    const int base = w4 * 8;
-                    const uint32_t b0 = (uint32_t) nib[base + 0] | ((uint32_t) nib[base + 4] << 4);
-                    const uint32_t b1 = (uint32_t) nib[base + 1] | ((uint32_t) nib[base + 5] << 4);
-                    const uint32_t b2 = (uint32_t) nib[base + 2] | ((uint32_t) nib[base + 6] << 4);
-                    const uint32_t b3 = (uint32_t) nib[base + 3] | ((uint32_t) nib[base + 7] << 4);
-                    dst_q4[w4 * 32] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                for (int m = 0; m < 32; ++m) {
+                    w[m] = 0.0f;
                 }
             }
-            const int b2 = (g * bpg + s) >> 1;
-            d_alpha2[((size_t) tile * (nb32 >> 1) + b2) * 32 + lane] = make_half2(a_pair[0], a_pair[1]);
-        }
-        rho_buf[g] = valid ? (1.005f * sqrtf(err_sq) + 1e-4f * sqrtf(w_sq) + 1e-6f) : 0.0f;
-    }
 
-    #pragma unroll
-    for (int g2 = 0; g2 < SM52_VHEAD_GROUPS / 2; ++g2) {
-        const half r0 = sm52_f32_to_f16_ceil_pos(rho_buf[2 * g2 + 0]);
-        const half r1 = sm52_f32_to_f16_ceil_pos(rho_buf[2 * g2 + 1]);
-        d_rho2[((size_t) tile * (SM52_VHEAD_GROUPS / 2) + g2) * 32 + lane] = make_half2(r0, r1);
+            const half ah     = __float2half_rn(wmax * (1.0f / 7.5f));
+            const float af    = __half2float(ah);
+            const float inv_a = (af > 0.0f) ? (1.0f / af) : 0.0f;
+            a_pair[pair_i]    = ah;
+
+            uint8_t nib[32];
+            #pragma unroll
+            for (int m = 0; m < 32; ++m) {
+                int h = (af > 0.0f) ? __float2int_rn(w[m] * inv_a) : 0;
+                h = max(-8, min(7, h));
+                nib[m] = (uint8_t) (h + 8);
+                const float diff = w[m] - af * (float) h;
+                err_sq = fmaf(diff, diff, err_sq);
+            }
+
+            const float rho_f = valid ? (1.005f * sqrtf(err_sq) + 1e-4f * sqrtf(w_sq) + 1e-7f) : 0.0f;
+            r_pair[pair_i]    = sm52_f32_to_f16_ceil_pos(rho_f);
+
+            uint32_t * dst_q4 = d_q4 + (((size_t) tile * nb32 + b32) * 128) + lane;
+            #pragma unroll
+            for (int w4 = 0; w4 < 4; ++w4) {
+                const int base = w4 * 8;
+                const uint32_t u0 = (uint32_t) nib[base + 0] | ((uint32_t) nib[base + 4] << 4);
+                const uint32_t u1 = (uint32_t) nib[base + 1] | ((uint32_t) nib[base + 5] << 4);
+                const uint32_t u2 = (uint32_t) nib[base + 2] | ((uint32_t) nib[base + 6] << 4);
+                const uint32_t u3 = (uint32_t) nib[base + 3] | ((uint32_t) nib[base + 7] << 4);
+                dst_q4[w4 * 32] = u0 | (u1 << 8) | (u2 << 16) | (u3 << 24);
+            }
+        }
+        const size_t idx2 = ((size_t) tile * (nb32 >> 1) + b2) * 32 + lane;
+        d_alpha2[idx2] = make_half2(a_pair[0], a_pair[1]);
+        d_rho2[idx2]   = make_half2(r_pair[0], r_pair[1]);
     }
 }
 
@@ -338,8 +328,8 @@ __global__ void sm52_vhead_build_q8_0_kernel(
         int32_t ncols_x,
         int32_t nrows_x,
         int32_t is_planar) {
-    const int lane = threadIdx.x;
-    const int tile = (int) blockIdx.x * (int) blockDim.y + (int) threadIdx.y;
+    const int lane   = threadIdx.x;
+    const int tile   = (int) blockIdx.x * (int) blockDim.y + (int) threadIdx.y;
     const int ntiles = (nrows_x + 31) >> 5;
     if (tile >= ntiles) {
         return;
@@ -347,99 +337,89 @@ __global__ void sm52_vhead_build_q8_0_kernel(
     const int row    = tile * 32 + lane;
     const bool valid = (row < nrows_x);
     const int nb32   = ncols_x / 32;
-    const int bpg    = nb32 / SM52_VHEAD_GROUPS;
     const size_t row_bytes = (size_t) nb32 * sizeof(block_q8_0);
     const size_t d_off     = (size_t) nb32 * 32;
     const uint8_t * r = valid ? (vx + (size_t) row * row_bytes) : nullptr;
 
-    float rho_buf[SM52_VHEAD_GROUPS];
-
-    for (int g = 0; g < SM52_VHEAD_GROUPS; ++g) {
-        float err_sq = 0.0f;
-        float w_sq   = 0.0f;
-        for (int s = 0; s < bpg; s += 2) {
-            half a_pair[2];
-            #pragma unroll
-            for (int pair_i = 0; pair_i < 2; ++pair_i) {
-                const int b32 = g * bpg + s + pair_i;
-                float w[32];
-                float wmax = 0.0f;
-                if (valid) {
-                    const int8_t * qs = nullptr;
-                    float df = 0.0f;
-                    if (is_planar) {
-                        qs = (const int8_t *) (r + b32 * 32);
-                        half dh;
-                        memcpy(&dh, r + d_off + b32 * sizeof(half), sizeof(half));
-                        df = __half2float(dh);
-                    } else {
-                        const block_q8_0 * blk = ((const block_q8_0 *) r) + b32;
-                        qs = blk->qs;
-                        half dh;
-                        memcpy(&dh, &blk->d, sizeof(half));
-                        df = __half2float(dh);
-                    }
-                    #pragma unroll
-                    for (int m = 0; m < 32; ++m) {
-                        const float v = df * (float) qs[m];
-                        w[m] = v;
-                        wmax = fmaxf(wmax, fabsf(v));
-                        w_sq = fmaf(v, v, w_sq);
-                    }
+    for (int b2 = 0; b2 < (nb32 >> 1); ++b2) {
+        half a_pair[2];
+        half r_pair[2];
+        #pragma unroll
+        for (int pair_i = 0; pair_i < 2; ++pair_i) {
+            const int b32 = (b2 << 1) + pair_i;
+            float w[32];
+            float wmax   = 0.0f;
+            float w_sq   = 0.0f;
+            float err_sq = 0.0f;
+            if (valid) {
+                const int8_t * qs = nullptr;
+                float df = 0.0f;
+                if (is_planar) {
+                    qs = (const int8_t *) (r + b32 * 32);
+                    half dh;
+                    memcpy(&dh, r + d_off + b32 * sizeof(half), sizeof(half));
+                    df = __half2float(dh);
                 } else {
-                    #pragma unroll
-                    for (int m = 0; m < 32; ++m) {
-                        w[m] = 0.0f;
-                    }
+                    const block_q8_0 * blk = ((const block_q8_0 *) r) + b32;
+                    qs = blk->qs;
+                    half dh;
+                    memcpy(&dh, &blk->d, sizeof(half));
+                    df = __half2float(dh);
                 }
-
-                const half ah  = __float2half_rn(wmax * (1.0f / 7.5f));
-                const float af = __half2float(ah);
-                const float inv_a = (af > 0.0f) ? (1.0f / af) : 0.0f;
-                a_pair[pair_i] = ah;
-
-                uint8_t nib[32];
                 #pragma unroll
                 for (int m = 0; m < 32; ++m) {
-                    int h = (af > 0.0f) ? __float2int_rn(w[m] * inv_a) : 0;
-                    h = max(-8, min(7, h));
-                    nib[m] = (uint8_t) (h + 8);
-                    const float diff = w[m] - af * (float) h;
-                    err_sq = fmaf(diff, diff, err_sq);
+                    const float v = df * (float) qs[m];
+                    w[m] = v;
+                    wmax = fmaxf(wmax, fabsf(v));
+                    w_sq = fmaf(v, v, w_sq);
                 }
-
-                uint32_t * dst_q4 = d_q4 + (((size_t) tile * nb32 + b32) * 128) + lane;
+            } else {
                 #pragma unroll
-                for (int w4 = 0; w4 < 4; ++w4) {
-                    const int base = w4 * 8;
-                    const uint32_t b0 = (uint32_t) nib[base + 0] | ((uint32_t) nib[base + 4] << 4);
-                    const uint32_t b1 = (uint32_t) nib[base + 1] | ((uint32_t) nib[base + 5] << 4);
-                    const uint32_t b2 = (uint32_t) nib[base + 2] | ((uint32_t) nib[base + 6] << 4);
-                    const uint32_t b3 = (uint32_t) nib[base + 3] | ((uint32_t) nib[base + 7] << 4);
-                    dst_q4[w4 * 32] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                for (int m = 0; m < 32; ++m) {
+                    w[m] = 0.0f;
                 }
             }
-            const int b2 = (g * bpg + s) >> 1;
-            d_alpha2[((size_t) tile * (nb32 >> 1) + b2) * 32 + lane] = make_half2(a_pair[0], a_pair[1]);
-        }
-        rho_buf[g] = valid ? (1.005f * sqrtf(err_sq) + 1e-4f * sqrtf(w_sq) + 1e-6f) : 0.0f;
-    }
 
-    #pragma unroll
-    for (int g2 = 0; g2 < SM52_VHEAD_GROUPS / 2; ++g2) {
-        const half r0 = sm52_f32_to_f16_ceil_pos(rho_buf[2 * g2 + 0]);
-        const half r1 = sm52_f32_to_f16_ceil_pos(rho_buf[2 * g2 + 1]);
-        d_rho2[((size_t) tile * (SM52_VHEAD_GROUPS / 2) + g2) * 32 + lane] = make_half2(r0, r1);
+            const half ah     = __float2half_rn(wmax * (1.0f / 7.5f));
+            const float af    = __half2float(ah);
+            const float inv_a = (af > 0.0f) ? (1.0f / af) : 0.0f;
+            a_pair[pair_i]    = ah;
+
+            uint8_t nib[32];
+            #pragma unroll
+            for (int m = 0; m < 32; ++m) {
+                int h = (af > 0.0f) ? __float2int_rn(w[m] * inv_a) : 0;
+                h = max(-8, min(7, h));
+                nib[m] = (uint8_t) (h + 8);
+                const float diff = w[m] - af * (float) h;
+                err_sq = fmaf(diff, diff, err_sq);
+            }
+
+            const float rho_f = valid ? (1.005f * sqrtf(err_sq) + 1e-4f * sqrtf(w_sq) + 1e-7f) : 0.0f;
+            r_pair[pair_i]    = sm52_f32_to_f16_ceil_pos(rho_f);
+
+            uint32_t * dst_q4 = d_q4 + (((size_t) tile * nb32 + b32) * 128) + lane;
+            #pragma unroll
+            for (int w4 = 0; w4 < 4; ++w4) {
+                const int base = w4 * 8;
+                const uint32_t u0 = (uint32_t) nib[base + 0] | ((uint32_t) nib[base + 4] << 4);
+                const uint32_t u1 = (uint32_t) nib[base + 1] | ((uint32_t) nib[base + 5] << 4);
+                const uint32_t u2 = (uint32_t) nib[base + 2] | ((uint32_t) nib[base + 6] << 4);
+                const uint32_t u3 = (uint32_t) nib[base + 3] | ((uint32_t) nib[base + 7] << 4);
+                dst_q4[w4 * 32] = u0 | (u1 << 8) | (u2 << 16) | (u3 << 24);
+            }
+        }
+        const size_t idx2 = ((size_t) tile * (nb32 >> 1) + b2) * 32 + lane;
+        d_alpha2[idx2] = make_half2(a_pair[0], a_pair[1]);
+        d_rho2[idx2]   = make_half2(r_pair[0], r_pair[1]);
     }
 }
 
-// Prologue kernel: precomputes exact fp32 (d8, -8 * d8 * sum_u) per (col, b32) and 1.002 * ||Y_g||_2 per (col, g),
-// and resets *d_surv_cnt = 0.
+// Prologue: computes exact fp32 (d8, -8*d8*sum_u, 1.002*||Y_b||_2, 0) per (col, b32) and resets *d_surv_cnt = 0.
 __launch_bounds__(256, 2)
 __global__ void sm52_vhead_prologue_kernel(
         const block_q8_1 * __restrict__ vy,
-        float2 * __restrict__ d_y_ds,
-        float * __restrict__ d_y_gnorm,
+        float4 * __restrict__ d_y_stat,
         int32_t * __restrict__ d_surv_cnt,
         int32_t nb32,
         int32_t ncols,
@@ -449,40 +429,24 @@ __global__ void sm52_vhead_prologue_kernel(
     if (col == 0 && tid == 0) {
         *d_surv_cnt = 0;
     }
-    if (col >= ncols) {
+    if (col >= ncols || tid >= nb32) {
         return;
     }
-    __shared__ float sm_blk_sq[SM52_VHEAD_MAX_NB32];
-
-    float blk_sq = 0.0f;
-    if (tid < nb32) {
-        const block_q8_1 * by = vy + (size_t) col * stride_col_y + tid;
-        const float d8 = __low2float(by->ds);
-        int sum_u  = 0;
-        int sum_u2 = 0;
-        #pragma unroll
-        for (int m = 0; m < 32; ++m) {
-            const int u = (int) by->qs[m];
-            sum_u  += u;
-            sum_u2 += u * u;
-        }
-        d_y_ds[col * SM52_VHEAD_MAX_NB32 + tid] = make_float2(d8, -8.0f * d8 * (float) sum_u);
-        blk_sq = (d8 * d8) * (float) sum_u2;
+    const block_q8_1 * by = vy + (size_t) col * stride_col_y + tid;
+    const float d8 = __low2float(by->ds);
+    int sum_u  = 0;
+    int sum_u2 = 0;
+    #pragma unroll
+    for (int m = 0; m < 32; ++m) {
+        const int u = (int) by->qs[m];
+        sum_u  += u;
+        sum_u2 += u * u;
     }
-    sm_blk_sq[tid] = blk_sq;
-    __syncthreads();
-
-    if (tid < SM52_VHEAD_GROUPS) {
-        const int bpg = nb32 / SM52_VHEAD_GROUPS;
-        float g_sq = 0.0f;
-        for (int s = 0; s < bpg; ++s) {
-            g_sq += sm_blk_sq[tid * bpg + s];
-        }
-        d_y_gnorm[col * SM52_VHEAD_GROUPS + tid] = 1.002f * sqrtf(g_sq);
-    }
+    const float y_bnorm = 1.002f * fabsf(d8) * sqrtf((float) sum_u2);
+    d_y_stat[col * SM52_VHEAD_MAX_NB32 + tid] = make_float4(d8, -8.0f * d8 * (float) sum_u, y_bnorm, 0.0f);
 }
 
-// Stage 1: Coarse 4-bit VMAD.S8.S8 + Cauchy-Schwarz UB + -FLT_MAX dst init + disjoint 16-row seed extraction.
+// Stage 1: Coarse 4-bit VMAD.S8.S8 + Per-32-Block Cauchy-Schwarz UB + -FLT_MAX dst init + 16-row seed extraction.
 template <int T_COLS>
 __launch_bounds__(128, 4)
 __global__ void sm52_vhead_stage1_kernel(
@@ -490,8 +454,7 @@ __global__ void sm52_vhead_stage1_kernel(
         const half2 * __restrict__ d_alpha2,
         const half2 * __restrict__ d_rho2,
         const block_q8_1 * __restrict__ vy,
-        const float2 * __restrict__ d_y_ds,
-        const float * __restrict__ d_y_gnorm,
+        const float4 * __restrict__ d_y_stat,
         float * __restrict__ d_ub,
         sm52_vhead_seed_pair * __restrict__ d_seed_cand,
         float * __restrict__ dst,
@@ -499,35 +462,29 @@ __global__ void sm52_vhead_stage1_kernel(
         int32_t nrows_x,
         uint32_t stride_col_y,
         uint32_t stride_col_dst) {
-    constexpr int B_TILE = 8; // 8 blocks of 32 = 256 dims per shared-memory tile
+    constexpr int B_TILE = 8;
     __shared__ int32_t sm_y_qs[T_COLS][B_TILE][8];
-    __shared__ float2  sm_y_ds[T_COLS][B_TILE];
-    __shared__ float   sm_y_gnorm[T_COLS][SM52_VHEAD_GROUPS];
+    __shared__ float4  sm_y_st[T_COLS][B_TILE];
 
-    const int lane  = threadIdx.x; // 0..31
-    const int warp  = threadIdx.y; // 0..3
-    const int flat  = warp * 32 + lane; // 0..127
-    const int tile  = (int) blockIdx.x * 4 + warp;
+    const int lane   = threadIdx.x;
+    const int warp   = threadIdx.y;
+    const int flat   = warp * 32 + lane;
+    const int tile   = (int) blockIdx.x * 4 + warp;
     const int ntiles = (nrows_x + 31) >> 5;
     const int nhalf  = (nrows_x + 15) >> 4;
     const int row    = tile * 32 + lane;
     const bool valid_tile = (tile < ntiles);
     const bool valid_row  = (row < nrows_x);
 
-    if (flat < T_COLS * SM52_VHEAD_GROUPS) {
-        const int c = flat / SM52_VHEAD_GROUPS;
-        const int g = flat % SM52_VHEAD_GROUPS;
-        sm_y_gnorm[c][g] = d_y_gnorm[c * SM52_VHEAD_GROUPS + g];
-    }
-
     float acc[T_COLS];
+    float margin[T_COLS];
     #pragma unroll
     for (int c = 0; c < T_COLS; ++c) {
-        acc[c] = 0.0f;
+        acc[c]    = 0.0f;
+        margin[c] = 0.0f;
     }
 
     for (int b0 = 0; b0 < nb32; b0 += B_TILE) {
-        // Cooperatively stage B_TILE * T_COLS Q8_1 blocks into shared memory (128 threads)
         for (int idx = flat; idx < T_COLS * B_TILE * 8; idx += 128) {
             const int c   = idx / (B_TILE * 8);
             const int rem = idx % (B_TILE * 8);
@@ -539,18 +496,20 @@ __global__ void sm52_vhead_stage1_kernel(
         if (flat < T_COLS * B_TILE) {
             const int c  = flat / B_TILE;
             const int jb = flat % B_TILE;
-            sm_y_ds[c][jb] = d_y_ds[c * SM52_VHEAD_MAX_NB32 + (b0 + jb)];
+            sm_y_st[c][jb] = d_y_stat[c * SM52_VHEAD_MAX_NB32 + (b0 + jb)];
         }
         __syncthreads();
 
         if (valid_tile) {
-            const half2 * alpha_base = d_alpha2 + (((size_t) tile * (nb32 >> 1) + (b0 >> 1)) * 32) + lane;
+            const size_t idx2_base   = (((size_t) tile * (nb32 >> 1) + (b0 >> 1)) * 32) + lane;
+            const half2 * alpha_base = d_alpha2 + idx2_base;
+            const half2 * rho_base   = d_rho2   + idx2_base;
             const uint32_t * q4_base = d_q4 + (((size_t) tile * nb32 + b0) * 128) + lane;
 
             #pragma unroll
             for (int pair_i = 0; pair_i < B_TILE / 2; ++pair_i) {
-                const half2 a01 = __ldg(alpha_base + pair_i * 32);
-                const float2 af = __half22float2(a01);
+                const float2 af = __half22float2(__ldg(alpha_base + pair_i * 32));
+                const float2 rf = __half22float2(__ldg(rho_base   + pair_i * 32));
 
                 // Even block (2 * pair_i)
                 {
@@ -580,8 +539,9 @@ __global__ void sm52_vhead_stage1_kernel(
                         sumi     = ggml_cuda_dp4a(v5, sm_y_qs[c][jb][5], sumi);
                         sumi     = ggml_cuda_dp4a(v6, sm_y_qs[c][jb][6], sumi);
                         sumi     = ggml_cuda_dp4a(v7, sm_y_qs[c][jb][7], sumi);
-                        const float2 ds = sm_y_ds[c][jb];
-                        acc[c] = fmaf(af.x, fmaf((float) sumi, ds.x, ds.y), acc[c]);
+                        const float4 st = sm_y_st[c][jb];
+                        acc[c]    = fmaf(af.x, fmaf((float) sumi, st.x, st.y), acc[c]);
+                        margin[c] = fmaf(rf.x, st.z, margin[c]);
                     }
                 }
 
@@ -613,8 +573,9 @@ __global__ void sm52_vhead_stage1_kernel(
                         sumi     = ggml_cuda_dp4a(v5, sm_y_qs[c][jb][5], sumi);
                         sumi     = ggml_cuda_dp4a(v6, sm_y_qs[c][jb][6], sumi);
                         sumi     = ggml_cuda_dp4a(v7, sm_y_qs[c][jb][7], sumi);
-                        const float2 ds = sm_y_ds[c][jb];
-                        acc[c] = fmaf(af.y, fmaf((float) sumi, ds.x, ds.y), acc[c]);
+                        const float4 st = sm_y_st[c][jb];
+                        acc[c]    = fmaf(af.y, fmaf((float) sumi, st.x, st.y), acc[c]);
+                        margin[c] = fmaf(rf.y, st.z, margin[c]);
                     }
                 }
             }
@@ -626,40 +587,21 @@ __global__ void sm52_vhead_stage1_kernel(
         return;
     }
 
-    float margin[T_COLS];
-    #pragma unroll
-    for (int c = 0; c < T_COLS; ++c) {
-        margin[c] = 0.0f;
-    }
-
-    const half2 * rho_base = d_rho2 + ((size_t) tile * (SM52_VHEAD_GROUPS / 2) * 32) + lane;
-    #pragma unroll
-    for (int g2 = 0; g2 < SM52_VHEAD_GROUPS / 2; ++g2) {
-        const half2 r01 = __ldg(rho_base + g2 * 32);
-        const float2 rf = __half22float2(r01);
-        #pragma unroll
-        for (int c = 0; c < T_COLS; ++c) {
-            margin[c] = fmaf(rf.x, sm_y_gnorm[c][2 * g2 + 0], margin[c]);
-            margin[c] = fmaf(rf.y, sm_y_gnorm[c][2 * g2 + 1], margin[c]);
-        }
-    }
-
     if (valid_row) {
         #pragma unroll
         for (int c = 0; c < T_COLS; ++c) {
-            d_ub[(size_t) c * nrows_x + row]         = acc[c] + margin[c];
-            dst[(size_t) c * stride_col_dst + row]   = -FLT_MAX;
+            d_ub[(size_t) c * nrows_x + row]       = acc[c] + margin[c];
+            dst[(size_t) c * stride_col_dst + row] = -FLT_MAX;
         }
     }
 
-    // Disjoint 16-lane half-warp max reduction for seed candidates
     #pragma unroll
     for (int c = 0; c < T_COLS; ++c) {
         float best_s = valid_row ? acc[c] : -FLT_MAX;
         int   best_r = valid_row ? row    : 0;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) {
-            const float os = ggml_cuda_shfl_xor(best_s, off, WARP_SIZE);
+            const float os   = ggml_cuda_shfl_xor(best_s, off, WARP_SIZE);
             const int   orow = ggml_cuda_shfl_xor(best_r, off, WARP_SIZE);
             if (os > best_s) {
                 best_s = os;
@@ -681,7 +623,7 @@ __global__ void sm52_vhead_pick_seeds_kernel(
         int32_t nhalf,
         int32_t n_seeds) {
     const int col = blockIdx.x;
-    const int tid = threadIdx.x; // 0..127
+    const int tid = threadIdx.x;
     const sm52_vhead_seed_pair * cand = d_seed_cand + (size_t) col * nhalf;
 
     float s0 = -FLT_MAX, s1 = -FLT_MAX;
@@ -705,7 +647,6 @@ __global__ void sm52_vhead_pick_seeds_kernel(
     sm_r[tid + 128] = r1;
     __syncthreads();
 
-    // 256-element descending bitonic sort (128 threads, 1 compare-swap per thread per step)
     for (int k = 2; k <= 256; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
             const int low = tid & (j - 1);
@@ -826,8 +767,8 @@ __device__ __forceinline__ void sm52_vhead_exact_row_q8_0(
         float (&out)[T_COLS]) {
     const int nb       = (int) (ncols_x / QK8_0);
     const size_t d_off = (size_t) nb * QK8_0;
-    const int blk0     = threadIdx.x >> 1;    // 0..15
-    const int half_blk = threadIdx.x & 1;     // 0 or 1
+    const int blk0     = threadIdx.x >> 1;
+    const int half_blk = threadIdx.x & 1;
 
     #pragma unroll
     for (int c = 0; c < T_COLS; ++c) {
@@ -870,7 +811,7 @@ __device__ __forceinline__ void sm52_vhead_exact_row_q8_0(
     }
 }
 
-// Stage 2B: Evaluates exact logits of the M distinct seed rows per column and sets d_thresh[col] = exact_(req_k).
+// Stage 2B: Evaluates exact logits of the M distinct seed rows per column, writes them to dst, and sets d_thresh[col].
 template <bool IS_Q6K>
 __launch_bounds__(128, 4)
 __global__ void sm52_vhead_eval_seeds_kernel(
@@ -878,15 +819,17 @@ __global__ void sm52_vhead_eval_seeds_kernel(
         const block_q8_1 * __restrict__ vy,
         const int32_t * __restrict__ d_top_seeds,
         float * __restrict__ d_thresh,
+        float * __restrict__ dst,
         uint32_t ncols_x,
         uint32_t nrows_x,
         uint32_t stride_col_y,
+        uint32_t stride_col_dst,
         int32_t n_seeds,
         int32_t req_k,
         int32_t is_planar) {
     const int col  = blockIdx.x;
-    const int lane = threadIdx.x; // 0..31
-    const int warp = threadIdx.y; // 0..3
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
     const int flat = warp * 32 + lane;
 
     __shared__ float sm_scores[SM52_VHEAD_MAX_SEEDS];
@@ -911,12 +854,12 @@ __global__ void sm52_vhead_eval_seeds_kernel(
             }
             if (lane == 0) {
                 sm_scores[m] = val[0];
+                dst[(size_t) col * stride_col_dst + (uint32_t) row] = val[0];
             }
         }
     }
     __syncthreads();
 
-    // 128-element descending bitonic sort using first 64 threads
     for (int k = 2; k <= 128; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
             if (flat < 64) {
@@ -979,16 +922,19 @@ __global__ void sm52_vhead_compact_kernel(
     }
 }
 
-// Stage 2D: Exact MMVQ row evaluation on surviving rows only (fixed grid, CUDA Graph safe).
+// Stage 2D: Exact MMVQ row evaluation on surviving rows (switches to sequential L2 scan if n_surv > nrows/8).
 template <bool IS_Q6K, int T_COLS>
 __launch_bounds__(128, 4)
 __global__ void sm52_vhead_stage2_exact_kernel(
         const uint8_t * __restrict__ vx,
         const block_q8_1 * __restrict__ vy,
+        const float * __restrict__ d_ub,
+        const float * __restrict__ d_thresh,
         const int32_t * __restrict__ d_surv_cnt,
         const uint32_t * __restrict__ d_survivors,
         float * __restrict__ dst,
         uint32_t ncols_x,
+        uint32_t nrows_x,
         uint32_t stride_col_y,
         uint32_t stride_col_dst,
         int32_t is_planar) {
@@ -999,18 +945,48 @@ __global__ void sm52_vhead_stage2_exact_kernel(
         ? (size_t) (ncols_x / QK_K) * sizeof(block_q6_K)
         : (size_t) (ncols_x / QK8_0) * sizeof(block_q8_0);
 
-    for (int idx = wid; idx < n_surv; idx += total_warps) {
-        const uint32_t row = d_survivors[idx];
-        float val[T_COLS];
-        if constexpr (IS_Q6K) {
-            sm52_vhead_exact_row_q6k<T_COLS>(vx + (size_t) row * row_bytes, vy, ncols_x, stride_col_y, is_planar != 0, val);
-        } else {
-            sm52_vhead_exact_row_q8_0<T_COLS>(vx + (size_t) row * row_bytes, vy, ncols_x, stride_col_y, is_planar != 0, val);
+    if (n_surv <= (int) (nrows_x >> 3)) {
+        for (int idx = wid; idx < n_surv; idx += total_warps) {
+            const uint32_t row = d_survivors[idx];
+            float val[T_COLS];
+            if constexpr (IS_Q6K) {
+                sm52_vhead_exact_row_q6k<T_COLS>(vx + (size_t) row * row_bytes, vy, ncols_x, stride_col_y, is_planar != 0, val);
+            } else {
+                sm52_vhead_exact_row_q8_0<T_COLS>(vx + (size_t) row * row_bytes, vy, ncols_x, stride_col_y, is_planar != 0, val);
+            }
+            if (threadIdx.x == 0) {
+                #pragma unroll
+                for (int c = 0; c < T_COLS; ++c) {
+                    dst[(size_t) c * stride_col_dst + row] = val[c];
+                }
+            }
         }
-        if (threadIdx.x == 0) {
+    } else {
+        float th[T_COLS];
+        #pragma unroll
+        for (int c = 0; c < T_COLS; ++c) {
+            th[c] = d_thresh[c];
+        }
+        for (uint32_t row = (uint32_t) wid; row < nrows_x; row += (uint32_t) total_warps) {
+            bool keep = false;
             #pragma unroll
             for (int c = 0; c < T_COLS; ++c) {
-                dst[(size_t) c * stride_col_dst + row] = val[c];
+                keep = keep || (d_ub[(size_t) c * nrows_x + row] >= th[c]);
+            }
+            if (!keep) {
+                continue;
+            }
+            float val[T_COLS];
+            if constexpr (IS_Q6K) {
+                sm52_vhead_exact_row_q6k<T_COLS>(vx + (size_t) row * row_bytes, vy, ncols_x, stride_col_y, is_planar != 0, val);
+            } else {
+                sm52_vhead_exact_row_q8_0<T_COLS>(vx + (size_t) row * row_bytes, vy, ncols_x, stride_col_y, is_planar != 0, val);
+            }
+            if (threadIdx.x == 0) {
+                #pragma unroll
+                for (int c = 0; c < T_COLS; ++c) {
+                    dst[(size_t) c * stride_col_dst + row] = val[c];
+                }
             }
         }
     }
@@ -1031,7 +1007,7 @@ static const sm52_vhead_entry * sm52_vhead_get_or_build_locked(
         }
     }
     if (is_capturing) {
-        return nullptr; // Never cudaMalloc or run 1-time builder during stream capture
+        return nullptr;
     }
 
     const int32_t ncols_x = (int32_t) src0->ne[0];
@@ -1041,7 +1017,7 @@ static const sm52_vhead_entry * sm52_vhead_get_or_build_locked(
 
     const size_t q4_bytes     = (size_t) ntiles * nb32 * 128 * sizeof(uint32_t);
     const size_t alpha2_bytes = (size_t) ntiles * (nb32 / 2) * 32 * sizeof(half2);
-    const size_t rho2_bytes   = (size_t) ntiles * (SM52_VHEAD_GROUPS / 2) * 32 * sizeof(half2);
+    const size_t rho2_bytes   = (size_t) ntiles * (nb32 / 2) * 32 * sizeof(half2);
     const size_t total_bytes  = q4_bytes + alpha2_bytes + rho2_bytes;
 
     ggml_cuda_set_device(device);
@@ -1090,7 +1066,7 @@ static const sm52_vhead_entry * sm52_vhead_get_or_build_locked(
     CUDA_CHECK(cudaGetLastError());
 
     if (get_sm52_fast_vhead_mode() >= 2) {
-        fprintf(stderr, "[sm52-vhead] built 4-bit Cauchy-Schwarz sidecar: type=%s V=%d D=%d planar=%d size=%.1f MiB\n",
+        fprintf(stderr, "[sm52-vhead] built v7.1 per-32-block 4-bit Cauchy-Schwarz sidecar: type=%s V=%d D=%d planar=%d size=%.1f MiB\n",
                 ggml_type_name(src0->type), nrows_x, ncols_x, is_planar ? 1 : 0, total_bytes / (1024.0 * 1024.0));
     }
 
@@ -1119,15 +1095,17 @@ int ggml_cuda_sm52_vhead_inspect_cgraph(const ggml_cgraph * cgraph, int node_idx
         return 0;
     }
 
-    // Mode 3 allows forced microbenchmarking (e.g. llama-bench) when no sampler is attached.
     if (mode == 3 && node_idx == cgraph->n_nodes - 1) {
         return 1;
     }
 
     std::array<const ggml_tensor *, 32> logit_views{};
     std::array<const ggml_tensor *, 32> topk_outs{};
-    int n_views = 0;
-    int n_topk  = 0;
+    int n_views        = 0;
+    int n_topk         = 0;
+    int n_direct_topk  = 0;
+    int n_greedy_final = 0;
+    bool has_non_greedy_sampler = false;
     logit_views[n_views++] = root;
 
     auto in_set = [](const std::array<const ggml_tensor *, 32> & arr, int cnt, const ggml_tensor * t) {
@@ -1148,6 +1126,12 @@ int ggml_cuda_sm52_vhead_inspect_cgraph(const ggml_cgraph * cgraph, int node_idx
         if (n == nullptr) {
             continue;
         }
+        if (n->op == GGML_OP_ARGMAX && std::strcmp(n->name, "greedy_argmax") == 0) {
+            n_greedy_final++;
+        } else if (std::strncmp(n->name, "dist_", 5) == 0 || std::strncmp(n->name, "adaptive_p", 10) == 0) {
+            has_non_greedy_sampler = true;
+        }
+
         bool touches_logits = in_set(logit_views, n_views, n->view_src);
         for (int s = 0; s < GGML_MAX_SRC && !touches_logits; ++s) {
             if (in_set(logit_views, n_views, n->src[s])) {
@@ -1186,20 +1170,26 @@ int ggml_cuda_sm52_vhead_inspect_cgraph(const ggml_cgraph * cgraph, int node_idx
                 return 0;
             }
             req_k = std::max(req_k, (int) k);
+            n_direct_topk++;
             if (n_topk < (int) topk_outs.size()) {
                 topk_outs[n_topk++] = n;
             }
             continue;
         }
-        // llama_sampler_top_k / min_p read ONLY the top-k / argmax indices via ggml_get_rows(logits_rows, top_k)
         if (n->op == GGML_OP_GET_ROWS &&
             in_set(logit_views, n_views, n->src[0]) &&
             in_set(topk_outs, n_topk, n->src[1])) {
             continue;
         }
 
-        // Any other op reading raw logits (e.g. SOFT_MAX, SUB for full-vocab min_p, ADD for logit_bias, ARGSORT) -> abort!
         return 0;
+    }
+
+    // When every TOP_K chain in cgraph terminates in greedy_argmax (temp == 0, n_probs == 0),
+    // TOP_K -> TOP_P -> MIN_P -> ARGMAX mathematically depends ONLY on rank #1 (argmax),
+    // so collapsing req_k to 1 raises the Cauchy-Schwarz threshold from logit_(K) to logit_(1)!
+    if (req_k > 1 && n_direct_topk > 0 && n_greedy_final == n_direct_topk && !has_non_greedy_sampler) {
+        req_k = 1;
     }
 
     return req_k;
@@ -1295,7 +1285,6 @@ bool ggml_cuda_sm52_vhead_try_launch(
         return false;
     }
 
-    // Ensure steady-state planar repack runs first if enabled (no-ops if already repacked or capturing)
     bool is_planar = false;
     if (src0->type == GGML_TYPE_Q6_K) {
         is_planar = ggml_cuda_planar_q6k_maybe_repack(src0, ctx.device, stream) ||
@@ -1342,33 +1331,33 @@ bool ggml_cuda_sm52_vhead_try_launch(
     const int32_t n_seeds = std::min<int32_t>(SM52_VHEAD_MAX_SEEDS, std::min<int32_t>(nhalf, std::max<int32_t>(16, 2 * req_k)));
     const block_q8_1 * vy = (const block_q8_1 *) src1_q8_1_ptr;
 
-    // 1. Prologue: activation group norms & zero-point offsets
+    // 1. Prologue: per-32-block activation norms & zero-point offsets
     sm52_vhead_prologue_kernel<<<(unsigned) ncols_dst, 256, 0, stream>>>(
-        vy, ws->d_y_ds, ws->d_y_gnorm, ws->d_surv_cnt, nb32, (int32_t) ncols_dst, (uint32_t) stride_col_y);
+        vy, ws->d_y_stat, ws->d_surv_cnt, nb32, (int32_t) ncols_dst, (uint32_t) stride_col_y);
     CUDA_CHECK(cudaGetLastError());
 
-    // 2. Stage 1: coarse 4-bit VMAD + Cauchy-Schwarz UB + seed extraction
+    // 2. Stage 1: coarse 4-bit VMAD + per-32-block Cauchy-Schwarz UB + seed extraction
     const dim3 s1_grid((ntiles + 3) / 4, 1, 1);
     const dim3 s1_block(32, 4, 1);
     switch (ncols_dst) {
         case 1:
             sm52_vhead_stage1_kernel<1><<<s1_grid, s1_block, 0, stream>>>(
-                d_q4, d_alpha2, d_rho2, vy, ws->d_y_ds, ws->d_y_gnorm, ws->d_ub, ws->d_seed_cand, dst_d,
+                d_q4, d_alpha2, d_rho2, vy, ws->d_y_stat, ws->d_ub, ws->d_seed_cand, dst_d,
                 nb32, (int32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
             break;
         case 2:
             sm52_vhead_stage1_kernel<2><<<s1_grid, s1_block, 0, stream>>>(
-                d_q4, d_alpha2, d_rho2, vy, ws->d_y_ds, ws->d_y_gnorm, ws->d_ub, ws->d_seed_cand, dst_d,
+                d_q4, d_alpha2, d_rho2, vy, ws->d_y_stat, ws->d_ub, ws->d_seed_cand, dst_d,
                 nb32, (int32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
             break;
         case 3:
             sm52_vhead_stage1_kernel<3><<<s1_grid, s1_block, 0, stream>>>(
-                d_q4, d_alpha2, d_rho2, vy, ws->d_y_ds, ws->d_y_gnorm, ws->d_ub, ws->d_seed_cand, dst_d,
+                d_q4, d_alpha2, d_rho2, vy, ws->d_y_stat, ws->d_ub, ws->d_seed_cand, dst_d,
                 nb32, (int32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
             break;
         case 4:
             sm52_vhead_stage1_kernel<4><<<s1_grid, s1_block, 0, stream>>>(
-                d_q4, d_alpha2, d_rho2, vy, ws->d_y_ds, ws->d_y_gnorm, ws->d_ub, ws->d_seed_cand, dst_d,
+                d_q4, d_alpha2, d_rho2, vy, ws->d_y_stat, ws->d_ub, ws->d_seed_cand, dst_d,
                 nb32, (int32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
             break;
         default:
@@ -1381,17 +1370,17 @@ bool ggml_cuda_sm52_vhead_try_launch(
         ws->d_seed_cand, ws->d_top_seeds, nhalf, n_seeds);
     CUDA_CHECK(cudaGetLastError());
 
-    // 4. Stage 2B: evaluate exact seed logits -> lower-bound threshold d_thresh[col]
+    // 4. Stage 2B: evaluate exact seed logits -> write to dst & set threshold d_thresh[col]
     const dim3 seed_block(32, 4, 1);
     if (src0->type == GGML_TYPE_Q6_K) {
         sm52_vhead_eval_seeds_kernel<true><<<(unsigned) ncols_dst, seed_block, 0, stream>>>(
-            (const uint8_t *) src0->data, vy, ws->d_top_seeds, ws->d_thresh,
-            (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y,
+            (const uint8_t *) src0->data, vy, ws->d_top_seeds, ws->d_thresh, dst_d,
+            (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
             n_seeds, req_k, is_planar ? 1 : 0);
     } else {
         sm52_vhead_eval_seeds_kernel<false><<<(unsigned) ncols_dst, seed_block, 0, stream>>>(
-            (const uint8_t *) src0->data, vy, ws->d_top_seeds, ws->d_thresh,
-            (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y,
+            (const uint8_t *) src0->data, vy, ws->d_top_seeds, ws->d_thresh, dst_d,
+            (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
             n_seeds, req_k, is_planar ? 1 : 0);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -1417,53 +1406,53 @@ bool ggml_cuda_sm52_vhead_try_launch(
     }
     CUDA_CHECK(cudaGetLastError());
 
-    // 6. Stage 2D: exact Q6_K / Q8_0 evaluation on surviving rows
+    // 6. Stage 2D: exact Q6_K / Q8_0 evaluation on surviving rows (or sequential L2 scan if > 12.5%)
     const dim3 s2_block(32, 4, 1);
     const int pflag = is_planar ? 1 : 0;
     if (src0->type == GGML_TYPE_Q6_K) {
         switch (ncols_dst) {
             case 1:
                 sm52_vhead_stage2_exact_kernel<true, 1><<<256, s2_block, 0, stream>>>(
-                    (const uint8_t *) src0->data, vy, ws->d_surv_cnt, ws->d_survivors, dst_d,
-                    (uint32_t) ncols_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
+                    (const uint8_t *) src0->data, vy, ws->d_ub, ws->d_thresh, ws->d_surv_cnt, ws->d_survivors, dst_d,
+                    (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
                 break;
             case 2:
                 sm52_vhead_stage2_exact_kernel<true, 2><<<256, s2_block, 0, stream>>>(
-                    (const uint8_t *) src0->data, vy, ws->d_surv_cnt, ws->d_survivors, dst_d,
-                    (uint32_t) ncols_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
+                    (const uint8_t *) src0->data, vy, ws->d_ub, ws->d_thresh, ws->d_surv_cnt, ws->d_survivors, dst_d,
+                    (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
                 break;
             case 3:
                 sm52_vhead_stage2_exact_kernel<true, 3><<<256, s2_block, 0, stream>>>(
-                    (const uint8_t *) src0->data, vy, ws->d_surv_cnt, ws->d_survivors, dst_d,
-                    (uint32_t) ncols_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
+                    (const uint8_t *) src0->data, vy, ws->d_ub, ws->d_thresh, ws->d_surv_cnt, ws->d_survivors, dst_d,
+                    (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
                 break;
             case 4:
                 sm52_vhead_stage2_exact_kernel<true, 4><<<256, s2_block, 0, stream>>>(
-                    (const uint8_t *) src0->data, vy, ws->d_surv_cnt, ws->d_survivors, dst_d,
-                    (uint32_t) ncols_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
+                    (const uint8_t *) src0->data, vy, ws->d_ub, ws->d_thresh, ws->d_surv_cnt, ws->d_survivors, dst_d,
+                    (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
                 break;
         }
     } else {
         switch (ncols_dst) {
             case 1:
                 sm52_vhead_stage2_exact_kernel<false, 1><<<256, s2_block, 0, stream>>>(
-                    (const uint8_t *) src0->data, vy, ws->d_surv_cnt, ws->d_survivors, dst_d,
-                    (uint32_t) ncols_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
+                    (const uint8_t *) src0->data, vy, ws->d_ub, ws->d_thresh, ws->d_surv_cnt, ws->d_survivors, dst_d,
+                    (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
                 break;
             case 2:
                 sm52_vhead_stage2_exact_kernel<false, 2><<<256, s2_block, 0, stream>>>(
-                    (const uint8_t *) src0->data, vy, ws->d_surv_cnt, ws->d_survivors, dst_d,
-                    (uint32_t) ncols_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
+                    (const uint8_t *) src0->data, vy, ws->d_ub, ws->d_thresh, ws->d_surv_cnt, ws->d_survivors, dst_d,
+                    (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
                 break;
             case 3:
                 sm52_vhead_stage2_exact_kernel<false, 3><<<256, s2_block, 0, stream>>>(
-                    (const uint8_t *) src0->data, vy, ws->d_surv_cnt, ws->d_survivors, dst_d,
-                    (uint32_t) ncols_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
+                    (const uint8_t *) src0->data, vy, ws->d_ub, ws->d_thresh, ws->d_surv_cnt, ws->d_survivors, dst_d,
+                    (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
                 break;
             case 4:
                 sm52_vhead_stage2_exact_kernel<false, 4><<<256, s2_block, 0, stream>>>(
-                    (const uint8_t *) src0->data, vy, ws->d_surv_cnt, ws->d_survivors, dst_d,
-                    (uint32_t) ncols_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
+                    (const uint8_t *) src0->data, vy, ws->d_ub, ws->d_thresh, ws->d_surv_cnt, ws->d_survivors, dst_d,
+                    (uint32_t) ncols_x, (uint32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, pflag);
                 break;
         }
     }
