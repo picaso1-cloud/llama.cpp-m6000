@@ -2939,7 +2939,13 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (graph->instances.empty()) {
-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
+        // [maxwell-sm52-opt] allow CUDA graphs on Maxwell (sm_52) behind GGML_CUDA_MAXWELL_GRAPHS=1
+        // (ported from average-user-887/llamaxwell-35 ggml-cuda.cu)
+        static const bool maxwell_graphs = []() {
+            const char * s = getenv("GGML_CUDA_MAXWELL_GRAPHS");
+            return s != nullptr && s[0] != '\0' && strcmp(s, "0") != 0;
+        }();
+        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA && !maxwell_graphs) {
             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
             }
