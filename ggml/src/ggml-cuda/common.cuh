@@ -870,8 +870,9 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
     return __dp4a(a, b, c);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
-#if defined(GGML_CUDA_SM52_VMAD_DP4A)
+#if !defined(GGML_CUDA_SM52_XMAD_ONLY)
     // VMAD.S8.S8: 4 instructions, 0 sign-extension temp registers (vs 6-inst XMAD)
+    // Default on sm_52 (Run #9: +2.2%..+3.0% prefill, +0.5% decode, 23,666/23,666 ops PASS)
     int r = c;
     asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
         "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
@@ -897,7 +898,7 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
     asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a2), "h"(b2));
     asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a3), "h"(b3));
     return c;
-#endif // GGML_CUDA_SM52_VMAD_DP4A
+#endif // GGML_CUDA_SM52_XMAD_ONLY
 #else  // fallback: byte-by-byte
     const int8_t * a8 = (const int8_t *) &a;
     const int8_t * b8 = (const int8_t *) &b;

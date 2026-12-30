@@ -2570,7 +2570,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // only collect very high-confidence draft tokens (per-step + cumulative)
                 cum_p[seq_id] *= p_top;
-                if (p_top < params.p_min || (cum_p_min > 0.0f && cum_p[seq_id] < cum_p_min)) {
+                if (p_top < params.p_min || (i > 0 && cum_p_min > 0.0f && cum_p[seq_id] < cum_p_min)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
