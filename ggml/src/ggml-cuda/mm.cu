@@ -146,7 +146,9 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
         if (ggml_is_contiguously_allocated(src0)) {
             const auto convert_func = traits::convert(src0->type);
-            GGML_ASSERT(convert_func != nullptr);
+            if (convert_func == nullptr) {
+                return false;
+            }
             convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
             const size_t src0_bs = ggml_blck_size(src0->type);
             s01 *= src0_bs;
@@ -154,7 +156,9 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
             s03 *= src0_bs;
         } else {
             const auto convert_func = traits::convert_nc(src0->type);
-            GGML_ASSERT(convert_func != nullptr);
+            if (convert_func == nullptr) {
+                return false;
+            }
             convert_func(src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
             s01 = ne00;
             s02 = ne01*s01;
@@ -171,7 +175,9 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
         if (ggml_is_contiguously_allocated(src1)) {
             const auto convert_func = traits::convert(src1->type);
-            GGML_ASSERT(convert_func != nullptr);
+            if (convert_func == nullptr) {
+                return false;
+            }
             convert_func(src1->data, src1_alloc.get(), ggml_nelements(src1), main_stream);
             const size_t src1_bs = ggml_blck_size(src1->type);
             s11 *= src1_bs;
@@ -179,7 +185,9 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
             s13 *= src1_bs;
         } else {
             const auto convert_func = traits::convert_nc(src1->type);
-            GGML_ASSERT(convert_func != nullptr);
+            if (convert_func == nullptr) {
+                return false;
+            }
             convert_func(src1->data, src1_alloc.get(), ne10, ne11, ne12, ne13, s11, s12, s13, main_stream);
             s11 = ne10;
             s12 = ne11*s11;
