@@ -114,6 +114,10 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     cudaStream_t main_stream = ctx.stream();
     cublasHandle_t cublas_h = ctx.cublas_handle();
 
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    // Maxwell (sm_52) and older have no tensor cores; use CUBLAS_GEMM_DEFAULT to avoid CUDA errors.
+    const cublasGemmAlgo_t ggml_cublas_algo = (cc >= GGML_CUDA_CC_VOLTA) ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+
     const size_t src0_ts = ggml_type_size(src0->type);
     GGML_ASSERT(nb00 == src0_ts);
     int64_t s01 = nb01 / src0_ts;
@@ -246,7 +250,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                            src1_ptr, cu_data_type_b, s11,
                     beta,   dst_ptr, cu_data_type,   ldc,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    ggml_cublas_algo));
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
@@ -262,7 +266,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 beta,   dst_ptr, cu_data_type,   ldc, ne1*ldc, // strideC
                 ne12*ne13,
                 cu_compute_type,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                ggml_cublas_algo));
     } else if (r2 == 1 && ne03 == 1 && ne02 > 1 && is_src0_cont_2 && is_src1_cont_2) {
         // src0 is broadcast across dim 3 only and src0, src1 are contiguous across dim 2
         // use one cublasGemmStridedBatchedEx per dim 3 index
@@ -276,7 +280,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     beta,   dst_ptr + i13*nbd3, cu_data_type,   ldc, stride_c, // strideC
                     ne12,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    ggml_cublas_algo));
         }
     } else {
         const size_t nb02_eff = s02 * sizeof(cuda_t);
@@ -326,7 +330,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ldc,
                     ne23,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    ggml_cublas_algo));
         } else {
             for (int64_t i13 = 0; i13 < ne13; ++i13) {
                 const int64_t i03 = i13 / r3;
@@ -350,7 +354,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                            b_i, cu_data_type_b, s11,
                                     beta,  c_i, cu_data_type,   ldc,
                                     cu_compute_type,
-                                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                    ggml_cublas_algo));
                     }
                 }
             }
@@ -395,6 +399,8 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
 // returns true if the GEMM applied the weight scale of dst
 static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    // Maxwell (sm_52) and older have no tensor cores; use CUBLAS_GEMM_DEFAULT to avoid CUDA errors.
+    const cublasGemmAlgo_t ggml_cublas_algo = (cc >= GGML_CUDA_CC_VOLTA) ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
