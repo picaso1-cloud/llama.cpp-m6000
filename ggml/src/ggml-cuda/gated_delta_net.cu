@@ -328,7 +328,10 @@ static inline bool ggml_cuda_sm52_gdn_f4_enabled() {
 static inline bool ggml_cuda_sm52_gdn_chunk_enabled() {
     static const bool enabled = []() {
         const char * v = std::getenv("GGML_CUDA_SM52_GDN_CHUNK");
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        if (v != nullptr && v[0] != '\0') {
+            return std::atoi(v) != 0;
+        }
+        return true;  // baked default: ON (proven +3.6% pp2048)
     }();
     return enabled;
 }
