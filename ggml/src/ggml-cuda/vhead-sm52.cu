@@ -1095,6 +1095,9 @@ int ggml_cuda_sm52_vhead_inspect_cgraph(const ggml_cgraph * cgraph, int node_idx
         return 0;
     }
 
+    // LoRA safety: vhead only fires when MUL_MAT(output.weight, cur) is the LAST graph node.
+    // If a LoRA adapter is active, llama.cpp adds MUL/ADD nodes after the output MUL_MAT,
+    // so node_idx != cgraph->n_nodes - 1 and vhead safely does not fire.
     if (mode == 3 && node_idx == cgraph->n_nodes - 1) {
         return 1;
     }
