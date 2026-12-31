@@ -1054,6 +1054,16 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             const char * x_exp = x + (size_t) (offset_x - row_base * stride_row_x) * sizeof(block_q6_K);
             ggml_cuda_mmq_load_tiles_q6_K_planar4<type, J, fallback, has_fusion>(
                 x_exp, x_gate, tile_x, row_base, kb0, tile_x_i_max, stride_row_x);
+        } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+            if (planar_x) {
+                const size_t exp_byte_off = (size_t) (offset_x - row_base * stride_row_x) * 98;  // 98 = sizeof(block_iq3_xxs)
+                const char * x_exp = x + exp_byte_off;
+                ggml_cuda_mmq_load_tiles_iq3_xxs_planar<type, J, fallback>(
+                    x_exp, x_gate, tile_x, row_base, kb0, tile_x_i_max, stride_row_x);
+            } else {
+                GGML_UNUSED_VARS(planar_x, row_base);
+                load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+            }
         } else {
             GGML_UNUSED_VARS(planar_x, row_base);
             load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
