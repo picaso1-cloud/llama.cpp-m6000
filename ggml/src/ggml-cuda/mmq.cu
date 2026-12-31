@@ -169,6 +169,34 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+static bool ggml_cuda_mmq_resolve_planar_iq3_xxs(
+        const ggml_tensor * src0, const ggml_tensor * gate, int device, cudaStream_t stream) {
+    if (src0->type != GGML_TYPE_IQ3_XXS) {
+        return false;
+    }
+    const bool p0 = ggml_cuda_planar_lookup(src0->data);
+    if (!gate) {
+        return p0;
+    }
+    const bool pg = ggml_cuda_planar_lookup(gate->data);
+    if (p0 == pg) {
+        return p0;
+    }
+    if (!p0 && ggml_cuda_planar_iq3_xxs_maybe_repack(src0, device, stream)) {
+        return true;
+    }
+    if (!pg && ggml_cuda_planar_iq3_xxs_maybe_repack(gate, device, stream)) {
+        return true;
+    }
+    if (p0) {
+        ggml_cuda_planar_unrepack_and_exclude(src0, device, stream);
+    }
+    if (pg) {
+        ggml_cuda_planar_unrepack_and_exclude(gate, device, stream);
+    }
+    return false;
+}
+
 static bool ggml_cuda_mmq_resolve_planar_q8_0(
         const ggml_tensor * src0, const ggml_tensor * gate, int device, cudaStream_t stream) {
     if (src0->type != GGML_TYPE_Q8_0) {
@@ -360,6 +388,7 @@ void ggml_cuda_mul_mat_q(
 
         const bool is_planar_x =
             ggml_cuda_mmq_resolve_planar_q8_0(src0, gate, ctx.device, stream) ||
+            ggml_cuda_mmq_resolve_planar_iq3_xxs(src0, gate, ctx.device, stream) ||
             ((src0->type == GGML_TYPE_Q6_K) && ggml_cuda_planar_q6k4_lookup(src0->data));
 
         const mmq_args args = {
@@ -445,7 +474,8 @@ void ggml_cuda_mul_mat_q(
     const bool is_planar_x =
         ((src0->type == GGML_TYPE_Q6_K) &&
          (ggml_cuda_planar_q6k4_lookup(src0->data) || ggml_cuda_planar_q6k4_maybe_repack(src0, ctx.device, stream))) ||
-        ggml_cuda_mmq_resolve_planar_q8_0(src0, gate, ctx.device, stream);
+        ggml_cuda_mmq_resolve_planar_q8_0(src0, gate, ctx.device, stream) ||
+        ggml_cuda_mmq_resolve_planar_iq3_xxs(src0, gate, ctx.device, stream);
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
