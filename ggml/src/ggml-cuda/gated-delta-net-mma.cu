@@ -652,13 +652,6 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
 #else
     // sm_52 (Maxwell) path: gated behind GGML_CUDA_SM52_GDN_WY env var
     // NOTE: The FP32 WY kernel is not yet implemented. The MMA intrinsics
-    // (mma, load_ldmatrix) do not exist on sm_52. A clean-room FP32 FFMA
-    // implementation is needed. For now, fall through to AR path.
-    if (info.cc == 520 && ggml_cuda_sm52_gdn_wy_enabled()) {
-        // TODO: implement FP32 WY kernel and return slice32 paths here
-        return gdn_path::ar;
-    }
-
     // sm_52 (Maxwell) path: gated behind GGML_CUDA_SM52_GDN_WY env var
 #ifdef GGML_CUDA_SM52_GDN_WY
     if (info.cc == 520 && ggml_cuda_sm52_gdn_wy_enabled()) {
