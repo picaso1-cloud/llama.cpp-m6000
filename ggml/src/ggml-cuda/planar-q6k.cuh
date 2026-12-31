@@ -32,6 +32,9 @@ bool ggml_cuda_planar_q8_0_eligible(const ggml_tensor * src0, int device);
 bool ggml_cuda_planar_q6k_maybe_repack(const ggml_tensor * src0, int device, cudaStream_t stream);
 bool ggml_cuda_planar_q6k4_maybe_repack(const ggml_tensor * src0, int device, cudaStream_t stream);
 bool ggml_cuda_planar_q8_0_maybe_repack(const ggml_tensor * src0, int device, cudaStream_t stream);
+bool ggml_cuda_planar_iq3_xxs_maybe_repack(const ggml_tensor * src0, int device, cudaStream_t stream);
+
+bool ggml_cuda_planar_iq3_xxs_enabled();
 
 void ggml_cuda_planar_invalidate_buffer(ggml_backend_buffer_t buffer);
 void ggml_cuda_planar_unrepack_for_read(ggml_backend_buffer_t buffer, const void * ptr, size_t size, int device, cudaStream_t stream);

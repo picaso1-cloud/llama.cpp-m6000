@@ -1794,6 +1794,77 @@ bool ggml_cuda_planar_q8_0_maybe_repack(const ggml_tensor * src0, int device, cu
     return true;
 }
 
+bool ggml_cuda_planar_iq3_xxs_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_CUDA_SM52_PLANAR_IQ3XXS");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+bool ggml_cuda_planar_iq3_xxs_maybe_repack(const ggml_tensor * src0, int device, cudaStream_t stream) {
+    if (!ggml_cuda_planar_iq3_xxs_enabled() || src0 == nullptr || src0->type != GGML_TYPE_IQ3_XXS) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_VOLTA) {
+        return false;
+    }
+    const ggml_tensor * root = src0->view_src ? src0->view_src : src0;
+    if (root->type != GGML_TYPE_IQ3_XXS || root->buffer == nullptr ||
+        ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    if (root->ne[2] != 1 || root->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1) {
+        return false;
+    }
+    if (root->ne[0] <= 0 || (root->ne[0] % 2048) != 0 || root->ne[1] < 1) {
+        return false;
+    }
+    const int nb = (int) (root->ne[0] / QK_K);
+    const size_t row_bytes = (size_t) nb * 98;  // 98 = sizeof(block_iq3_xxs)
+    if (row_bytes > 32768 || !ggml_is_contiguous(root)) {
+        return false;
+    }
+    if (src0->ne[0] != root->ne[0] || src0->nb[1] != root->nb[1] || src0->nb[1] != (size_t) nb * 98) {
+        return false;
+    }
+    const uintptr_t root_addr = (uintptr_t) root->data;
+    const uintptr_t src0_addr = (uintptr_t) src0->data;
+    if ((root_addr % 16) != 0 || src0_addr < root_addr || ((src0_addr - root_addr) % row_bytes) != 0) {
+        return false;
+    }
+    const size_t root_nbytes = ggml_nbytes(root);
+    if (src0_addr + ggml_nbytes(src0) > root_addr + root_nbytes) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_planar_mutex);
+    if (sm52_planar_is_excluded_locked(root->buffer, root_addr, root_addr + root_nbytes)) {
+        return false;
+    }
+    if (const ggml_cuda_planar_entry * existing = sm52_planar_find_locked(src0_addr)) {
+        return existing->type == GGML_TYPE_IQ3_XXS && existing->nb == nb;
+    }
+
+    sm52_planar_register_stats_once();
+    sm52_repack_iq3_xxs_per_row_kernel<<<(unsigned) root->ne[1], 128, row_bytes, stream>>>(
+        (uint8_t *) root->data, nb, (int) root->ne[1]);
+    CUDA_CHECK(cudaGetLastError());
+
+    ggml_cuda_planar_entry e;
+    e.buffer     = root->buffer;
+    e.base       = root_addr;
+    e.end        = root_addr + root_nbytes;
+    e.type       = GGML_TYPE_IQ3_XXS;
+    e.nb         = nb;
+    e.nrows      = (int) root->ne[1];
+    e.group_rows = 1;
+    e.device     = device;
+    sm52_planar_insert_sorted_locked(e);
+    return true;
+}
+
 void ggml_cuda_planar_invalidate_buffer(ggml_backend_buffer_t buffer) {
     if (!sm52_buffer_has_planar(buffer)) {
         return;
