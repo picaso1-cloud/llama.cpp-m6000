@@ -1313,6 +1313,75 @@ __global__ void sm52_unrepack_q8_0_per_row_kernel(uint8_t * __restrict__ data, i
     }
 }
 
+// IQ3_XXS repack: block = d (2B) + qs (96B) = 98B, 98 % 16 = 2
+// Planar layout: [qs: nb * 96 B] [d: nb * 2 B]
+// qs plane is 16-byte aligned per block (96 % 16 = 0)
+// d plane needs nb % 8 == 0 for 16-byte alignment (nb * 2 % 16 == 0)
+__global__ void sm52_repack_iq3_xxs_per_row_kernel(uint8_t * __restrict__ data, int nb, int nrows) {
+    const int row = blockIdx.x;
+    if (row >= nrows) return;
+    const size_t row_bytes = (size_t) nb * 98;  // nb * sizeof(block_iq3_xxs)
+    uint8_t * r = data + (size_t) row * row_bytes;
+    extern __shared__ uint8_t smem[];
+    // Copy original data to shared memory
+    const size_t n_bytes = row_bytes;
+    for (size_t i = threadIdx.x; i < n_bytes; i += blockDim.x) {
+        smem[i] = r[i];
+    }
+    __syncthreads();
+    // Write planar layout: [qs: nb*96] [d: nb*2]
+    uint8_t * dst_qs = r;  // qs plane starts at 0
+    uint16_t * dst_d = (uint16_t *) (r + (size_t) nb * 96);  // d plane after qs
+    for (int b = 0; b < nb; b++) {
+        // Extract d and qs from original block
+        const uint8_t * src_b = smem + (size_t) b * 98;
+        uint16_t d_val = (uint16_t) src_b[0] | ((uint16_t) src_b[1] << 8);
+        const uint8_t * qs_src = src_b + 2;  // qs starts after d
+        // Write d
+        if (threadIdx.x == 0 || (b % (blockDim.x) == threadIdx.x)) {
+            // Only one thread writes d per block to avoid races
+        }
+        // Write qs (96 bytes per block)
+        for (int j = threadIdx.x; j < 96; j += blockDim.x) {
+            dst_qs[(size_t) b * 96 + j] = qs_src[j];
+        }
+    }
+    // Write d values
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        const uint8_t * src_b = smem + (size_t) b * 98;
+        uint16_t d_val = (uint16_t) src_b[0] | ((uint16_t) src_b[1] << 8);
+        dst_d[b] = d_val;
+    }
+    __syncthreads();
+}
+
+__global__ void sm52_unrepack_iq3_xxs_per_row_kernel(uint8_t * __restrict__ data, int nb, int nrows) {
+    const int row = blockIdx.x;
+    if (row >= nrows) return;
+    const size_t row_bytes = (size_t) nb * 98;
+    uint8_t * r = data + (size_t) row * row_bytes;
+    extern __shared__ uint8_t smem[];
+    // Copy planar data to shared memory
+    const size_t n_bytes = row_bytes;
+    for (size_t i = threadIdx.x; i < n_bytes; i += blockDim.x) {
+        smem[i] = r[i];
+    }
+    __syncthreads();
+    const uint8_t * src_qs = smem;  // qs plane
+    const uint16_t * src_d = (const uint16_t *) (smem + (size_t) nb * 96);  // d plane
+    // Write original interleaved blocks
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        uint8_t * dst_b = r + (size_t) b * 98;
+        uint16_t d_val = src_d[b];
+        dst_b[0] = (uint8_t)(d_val & 0xFF);
+        dst_b[1] = (uint8_t)((d_val >> 8) & 0xFF);
+        // Copy qs
+        for (int j = 0; j < 96; j++) {
+            dst_b[2 + j] = src_qs[(size_t) b * 96 + j];
+        }
+    }
+}
+
 static void sm52_planar_repack_entry_locked(const ggml_cuda_planar_entry & e, int device, cudaStream_t stream) {
     ggml_cuda_set_device(device);
     if (e.type == GGML_TYPE_Q6_K) {
