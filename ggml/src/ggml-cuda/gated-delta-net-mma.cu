@@ -9,6 +9,14 @@ constexpr int D = 128;
 using bf16      = nv_bfloat16;
 
 template <int R, int C> struct matrix {
+#ifdef GGML_CUDA_SM52_GDN_WY
+    static constexpr int alloc = C + 1;
+    float data[R * alloc];
+    static __device__ __forceinline__ int index(int r, int c) { return r * alloc + c; }
+    __device__ __forceinline__ void store(int r, int c, float x) { data[index(r, c)] = x; }
+    __device__ __forceinline__ float load(int r, int c) const { return data[index(r, c)]; }
+    __device__ __forceinline__ void store2(int r, int c, float2 x) { store(r, c, x.x); store(r, c + 1, x.y); }
+#else
 #ifdef GGML_USE_HIP
     static constexpr int alloc = C + 4;
 #else
@@ -44,6 +52,7 @@ template <int R, int C> struct matrix {
         hi[i]        = h;
         lo[i]        = __float2bfloat16(x - __bfloat162float(h));
     }
+#endif // GGML_CUDA_SM52_GDN_WY
 };
 
 template <int C, int V> struct alignas(128) shared {
@@ -61,7 +70,7 @@ template <int C, int V> struct alignas(128) shared {
     static __device__ __forceinline__ int lower_index(int r, int c) { return r * C + c; }
 };
 
-#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
+#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE) || defined(GGML_CUDA_SM52_GDN_WY)
 
 #ifdef GGML_CUDA_SM52_GDN_WY
 // sm_52: FP32 types and FFMA products (no Tensor Cores)
@@ -82,6 +91,15 @@ template <int R, int Cc> struct matrix_sm52 {
 // For sm_52, we use float matrix instead of bf16
 #define matrix matrix_sm52
 #else
+#ifdef GGML_CUDA_SM52_GDN_WY
+// sm_52: simple acc type (4 floats per lane)
+struct acc {
+    static constexpr int ne = 4;
+    float x[4];
+    static __device__ __forceinline__ int get_i(int idx) { return idx / 2; }
+    static __device__ __forceinline__ int get_j(int idx) { return idx % 2; }
+};
+#else
 using namespace ggml_cuda_mma;
 #ifdef GGML_USE_HIP
 using acc    = tile<16, 16, float, DATA_LAYOUT_J_MAJOR>;
@@ -92,6 +110,7 @@ using acc    = tile<16, 8, float>;
 using a_tile = tile<16, 8, nv_bfloat162>;
 using b_tile = tile<8, 8, nv_bfloat162>;
 #endif // GGML_USE_HIP
+#endif // GGML_CUDA_SM52_GDN_WY
 #endif // GGML_CUDA_SM52_GDN_WY
 
 // matrix struct (shared between Ampere and sm_52)
@@ -239,6 +258,22 @@ __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col,
     return t;
 }
 
+#ifdef GGML_CUDA_SM52_GDN_WY
+template <int K, bool TA = false, bool TB = false, int AR, int AC, int BR, int BC>
+__device__ __forceinline__ void product(acc & c, const matrix<AR, AC> & a, const matrix<BR, BC> & b, int row, int col) {
+    for (int i = 0; i < acc::ne; i++) {
+        float acc_val = c.x[i];
+        int r = row + acc::get_i(i);
+        int cc = col + acc::get_j(i);
+        for (int k = 0; k < K; k++) {
+            float a_val = TA ? a.load(cc, k) : a.load(r, k);
+            float b_val = TB ? b.load(r, k) : b.load(cc, k);
+            acc_val = fmaf(a_val, b_val, acc_val);
+        }
+        c.x[i] = acc_val;
+    }
+}
+#else
 template <int K, bool TA = false, bool TB = false, int AR, int AC, int BR, int BC>
 __device__ __forceinline__ void product(acc & c, const matrix<AR, AC> & a, const matrix<BR, BC> & b, int row, int col) {
 #pragma unroll
@@ -252,7 +287,17 @@ __device__ __forceinline__ void product(acc & c, const matrix<AR, AC> & a, const
         mma(c, ah, bh);
     }
 }
+#endif // GGML_CUDA_SM52_GDN_WY
 
+#ifdef GGML_CUDA_SM52_GDN_WY
+template <int R, int C>
+__device__ __forceinline__ void store(matrix<R, C> & m, const acc & x, int r, int c) {
+#pragma unroll
+    for (int i = 0; i < acc::ne; ++i) {
+        m.store(r + acc::get_i(i), c + acc::get_j(i), x.x[i]);
+    }
+}
+#else
 template <int R, int C>
 __device__ __forceinline__ void store(matrix<R, C> & m, const acc & x, int r, int c) {
 #pragma unroll
@@ -266,9 +311,10 @@ __device__ __forceinline__ void store(matrix<R, C> & m, const acc & x, int r, in
     }
 #endif // GGML_USE_HIP
 }
+#endif // GGML_CUDA_SM52_GDN_WY
 #endif // !GGML_CUDA_SM52_GDN_WY
 
-#endif // defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
+#endif // defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE) || defined(GGML_CUDA_SM52_GDN_WY)
 
 // Each block owns V independent value columns and advances by C tokens.
 // Keep recurrent state in FP32; pack high/residual BF16 operands inside the block.
@@ -500,7 +546,11 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             const int t = i / V;
             const int v = i % V;
             const int j = s.scratch.solved.index(t, v);
+#ifdef GGML_CUDA_SM52_GDN_WY
+            const float x = s.scratch.solved.load(t, v);
+#else
             const float x = __bfloat162float(s.scratch.solved.hi[j]) + __bfloat162float(s.scratch.solved.lo[j]);
+#endif // GGML_CUDA_SM52_GDN_WY
             s.delta.store(t, v, x * expf(s.prefix[valid - 1] - s.prefix[t]));
         }
         __syncthreads();
@@ -608,6 +658,19 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
         // TODO: implement FP32 WY kernel and return slice32 paths here
         return gdn_path::ar;
     }
+
+    // sm_52 (Maxwell) path: gated behind GGML_CUDA_SM52_GDN_WY env var
+#ifdef GGML_CUDA_SM52_GDN_WY
+    if (info.cc == 520 && ggml_cuda_sm52_gdn_wy_enabled()) {
+        if (a.n_tokens >= 64 && init<16, 32, 1>(device)) {
+            return gdn_path::slice32_one_block;
+        }
+        if (a.n_tokens >= 128 && init<16, 32, 2>(device)) {
+            return gdn_path::slice32_two_blocks;
+        }
+        return gdn_path::ar;
+    }
+#endif // GGML_CUDA_SM52_GDN_WY
 
     // Enable only architectures benchmarked for this schedule. MMA support alone does not imply a speedup.
     if (!ampere_mma_available(info.cc) ||
