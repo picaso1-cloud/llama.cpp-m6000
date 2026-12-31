@@ -1247,6 +1247,42 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 }
 
 
+// [SCALE ->] SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM -> MUL by structure only (no data pointers, so graph_optimize
+// can use it too). n_pre is the number of gate nodes in front of the DSV4_HC_POST.
+static bool ggml_cuda_match_hc_post_rms_norm(const ggml_cgraph * cgraph, int i, int & n_pre) {
+    const int n = cgraph->n_nodes;
+    const ggml_tensor * a = cgraph->nodes[i];
+    n_pre = 0;
+    if (a->op == GGML_OP_SCALE && i + 1 < n && cgraph->nodes[i + 1]->op == GGML_OP_UNARY) {
+        n_pre = 3;
+    } else if (a->op == GGML_OP_UNARY) {
+        n_pre = 2;
+    } else {
+        return false;
+    }
+    if (i + n_pre + 2 >= n) {
+        return false;
+    }
+    const ggml_tensor * sig       = cgraph->nodes[i + n_pre - 2];
+    const ggml_tensor * scale_out = cgraph->nodes[i + n_pre - 1];
+    const ggml_tensor * hc        = cgraph->nodes[i + n_pre];
+    const ggml_tensor * rms       = cgraph->nodes[i + n_pre + 1];
+    const ggml_tensor * mul       = cgraph->nodes[i + n_pre + 2];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || scale_out->op != GGML_OP_SCALE ||
+            hc->op != GGML_OP_DSV4_HC_POST || rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL) {
+        return false;
+    }
+    if ((n_pre == 3 && sig->src[0] != a) || scale_out->src[0] != sig || hc->src[2] != scale_out || hc->src[3] != nullptr ||
+            rms->src[0] != hc || (mul->src[0] != rms && mul->src[1] != rms)) {
+        return false;
+    }
+    if ((n_pre == 3 && ggml_get_op_params_f32(a, 1) != 0.0f) || ggml_get_op_params_f32(scale_out, 1) != 0.0f) {
+        return false;
+    }
+    const ggml_tensor * post = n_pre == 3 ? a->src[0] : sig->src[0];
+    return post->type == GGML_TYPE_F32 && ggml_are_same_shape(post, scale_out);
+}
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
