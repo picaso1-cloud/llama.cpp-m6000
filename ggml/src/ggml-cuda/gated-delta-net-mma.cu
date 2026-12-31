@@ -665,19 +665,6 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     }
 #endif // GGML_CUDA_SM52_GDN_WY
 
-    // sm_52 (Maxwell) path: gated behind GGML_CUDA_SM52_GDN_WY env var
-#ifdef GGML_CUDA_SM52_GDN_WY
-    if (info.cc == 520 && ggml_cuda_sm52_gdn_wy_enabled()) {
-        if (a.n_tokens >= 64 && init<16, 32, 1>(device)) {
-            return gdn_path::slice32_one_block;
-        }
-        if (a.n_tokens >= 128 && init<16, 32, 2>(device)) {
-            return gdn_path::slice32_two_blocks;
-        }
-        return gdn_path::ar;
-    }
-#endif // GGML_CUDA_SM52_GDN_WY
-
     // Enable only architectures benchmarked for this schedule. MMA support alone does not imply a speedup.
     if (!ampere_mma_available(info.cc) ||
         (info.cc != GGML_CUDA_CC_AMPERE_GA10X && info.cc != GGML_CUDA_CC_ADA_LOVELACE &&
