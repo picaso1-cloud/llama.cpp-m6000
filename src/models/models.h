@@ -7,6 +7,8 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <mutex>
+#include <unordered_set>
 
 class llama_memory_hybrid_idx_context;
 
@@ -3144,6 +3146,12 @@ struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_kpool;
+    // hc weights with the 1/hc factor folded in, where that is exact
+    mutable std::unordered_set<const ggml_tensor *> hc_prescaled_set;
+    mutable std::once_flag hc_fold_once;
+
+    void hc_fold_impl() const;
+    void hc_fold() const { std::call_once(hc_fold_once, [this] { hc_fold_impl(); }); }
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -3155,7 +3163,9 @@ struct llama_model_qwen4exp : public llama_model_base {
         // the helpers alone, graph_mtp builds its own body
         struct no_build {};
         graph(const llm_graph_params & params, no_build) :
-            llm_build_delta_net_base(params) {}
+            llm_build_delta_net_base(params) {
+            static_cast<const llama_model_qwen4exp &>(model).hc_fold();
+        }
 
         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
         struct hc_mix {
@@ -3177,6 +3187,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * block_out,
                     ggml_tensor * inject,
                             int   il);
+
+        bool hc_prescaled(const ggml_tensor * w) const;
 
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,

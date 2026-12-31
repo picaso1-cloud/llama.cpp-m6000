@@ -2964,6 +2964,36 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
     }
 }
 
+// UNARY -> MUL where the slices [ne0, ne1] of the operands are contiguous but not the tensors: the output gate of a
+// recurrent layer that is a part of the rows of a merged matmul, with more than one token
+static bool ggml_cuda_can_fuse_unary_mul_slices(const ggml_cgraph * cgraph, int i) {
+    static const bool enabled = (getenv("GGML_CUDA_FUSE_UNARY_MUL_SLICES") != nullptr && atoi(getenv("GGML_CUDA_FUSE_UNARY_MUL_SLICES")) != 0);
+    if (!enabled || !ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
+        return false;
+    }
+
+    const ggml_tensor * unary = cgraph->nodes[i];
+    const ggml_tensor * mul   = cgraph->nodes[i + 1];
+    const ggml_tensor * x     = unary->src[0];
+    const ggml_tensor * other = mul->src[0] == unary ? mul->src[1] : mul->src[0];
+
+    const ggml_unary_op op = ggml_get_unary_op(unary);
+    if (op != GGML_UNARY_OP_SILU && op != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    if (other == unary || !ggml_are_same_shape(x, other) || !ggml_is_contiguous(mul)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { x, other }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || !ggml_is_contiguous_to_2(t) || !ggml_is_contiguous_2(t)) {
+            return false;
+        }
+    }
+    // x is dead after the UNARY, so the allocator may have given its memory to the MUL
+    return mul->type == GGML_TYPE_F32 && !ggml_cuda_tensors_overlap(mul, x) &&
+           (!ggml_cuda_tensors_overlap(mul, other) || (mul->data == other->data && ggml_is_contiguous(other)));
+}
+
 // gated delta net with its inputs (single gate):
 // RMS_NORM -> SCALE (q), RMS_NORM -> SCALE (k), ADD(alpha, dt) -> SOFTPLUS -> MUL(a) -> RESHAPE (gate), SIGMOID (beta),
 // GATED_DELTA_NET -> the stores of ggml_cuda_try_gdn_cache_fusion
@@ -4083,6 +4113,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
+        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        return 1;
+    }
+
+    if (node->op == GGML_OP_UNARY && ggml_cuda_can_fuse_unary_mul_slices(cgraph, i)) {
         ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
