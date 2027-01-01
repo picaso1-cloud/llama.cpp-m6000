@@ -86,6 +86,238 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [Models](docs/models.md)
 - [Release process](docs/release.md)
 
+## M6000 / GM200 Fork — Pre-Turing (sm_52) Optimization Guide
+
+> **Fork:** `picaso1-cloud/llama.cpp-m6000` · **Branch:** `m6000-gm200-v8-prefill` · **Tag:** `v8.0-m6000-prefill` (commit `298f083dd`)
+> **Target:** NVIDIA Quadro M6000 (24 GB, sm_52, Pascal) · CUDA 12.6 · Driver 580.196.07
+> **Goal:** State-of-the-art LLM inference on pre-Turing GPUs (no Tensor Cores, no dp4a, no fast FP16)
+
+This fork optimizes llama.cpp for pre-Turing NVIDIA GPUs (Maxwell/Pascal, sm_52). It is the production engine behind the homelab1 inference stack (LFM3-Omni-2B, Qwen4-TableFree-Q3_K_XL, MiniCPM5).
+
+---
+
+### What's Changed (vs upstream)
+
+#### 1. XMAD / VMAD dp4a Emulation (v3)
+- Replaced software dp4a with hardware XMAD/VMAD instructions on sm_52
+- `mmvq.cu` routes sm_52 to `XMAD/VMAD` dp4a (closing `sacroferno` patch series)
+- MMQ tile sizes tuned for Pascal: `MMQ_PARAMETERS_MAXWELL` (1 warp × 4 rows)
+
+#### 2. Gated DeltaNet FP32 WY Kernel (v8 Stage 2)
+- Full FP32 WY kernel: `fmaf()` product replacing 3 MMA calls, FP32 matrix/load/store
+- Shared memory: 37.125 KiB (fits 48 KiB budget, `STACK:0`/`LOCAL:0`)
+- Env gate: `GGML_CUDA_SM52_GDN_WY=1`
+- **Numerical:** PPL=1.0006 (identical with/without), greedy generation "Paris" PASS
+- **test-backend-ops:** 94/94 GATED_DELTA_NET PASS
+
+#### 3. Planar IQ3_XXS Repacking (v8 Stage 3)
+- `sm52_repack_iq3_xxs_per_row_kernel` + `ggml_cuda_planar_iq3_xxs_maybe_repack()`
+- Misaligned 98-byte blocks → 16-byte-aligned planes (qs: 96B, d: grouped)
+- IQ3_XXS = 75.5% of Qwen4-TableFree weights (114 tensors, 11.7 GB)
+- **Benchmark:** +0.8% pp512 (477.74 → 480.61), modest (qs already aligned per-block)
+- **test-backend-ops:** 23664/23664 PASS
+
+#### 4. MIT Prefill Patches from shinbunbun (v8 Stage 1, 9 clean patches)
+| Patch | File(s) | Description |
+|---|---|---|
+| 14 | getrows.cu | Narrow-row GET_ROWS optimization |
+| 15 | llama-model.cpp | MTP draft vocab |
+| 21 | ggml-backend.cpp | Scheduler reset (lazy) |
+| 28 | top-k.cu | TOP_K partial sort |
+| 34 | llama-context.cpp | Negative IDs handling |
+| 38 | getrows.cu | Q4_0 block gather |
+| 42 | qwen4exp.cpp | HC exact computation |
+| 68 | fusion.cu, unary.cu | Unary mul fusion |
+| 72 | ggml-cpu.c | CPU MoE miss fusion |
+
+**Result:** pp512 +5.7%, pp2048 +21.7%, pp4096 +20.2% vs v7.1 baseline
+
+#### 5. Zero-Code Engine Sweeps (v8 Stage 0)
+- **GDN_CHUNK=1** baked as default (+3.6% pp2048, env: `GGML_CUDA_SM52_GDN_CHUNK`)
+- **ub=2048** for wide prefill (+19.5% pp2048, `-b 2048 -ub 2048`)
+- **fwht INT4 KV** tested (q4_0/q4_0 viable for VRAM-constrained co-host)
+- **MTP prefill tax:** ~2.7% (486.8 → 473.5 prompt_ts), **MTP tg gain: +20.9%** (37.4 → 45.2)
+
+#### 6. FAST_VHEAD Safety Guard (v8 Stage 1)
+- vhead code guards with `node_idx == cgraph->n_nodes - 1` (last-node check)
+- LoRA adapters add nodes after output MUL_MAT → vhead safely doesn't fire
+- Existing guards sufficient; documented + verified
+
+#### 7. MTP ctx_dft Prefill (v8 Stage 1)
+- `output = (k == n_tokens - 1)` ensures only last token produces logits during prefill
+- Draft context only computes LM_HEAD on final prompt token
+
+#### 8. Sparse Flash Attention (lxe corpus, Tier 1)
+- `use_sparse` / `compact_mask` for sparse KV skipping
+- +50-55% prefill at 53K+ context (at 16K production context, expect materially less)
+
+#### 9. FAST_VHEAD + 4-token lookup + 2-stage bit-plane (Magic Keys, deferred Tier 3)
+
+---
+
+### Performance Numbers (v8.0-m6000-prefill)
+
+#### Qwen4-TableFree-Q3_K_XL (15 GB, Tier-1 production)
+| Metric | v7.1 baseline | v8.0 (Stage 0+1) | Delta |
+|---|---:|---:|---:|
+| pp512 | 450.50 | 476.31 | +5.7% |
+| pp2048 | 442.91 | 538.92 | +21.7% |
+| pp4096 | 428.25 | 514.89 | +20.2% |
+| tg128 | 40.89 | 40.98 | +0.2% |
+| tg (MTP) | 45.5 (v7.1) | 45.5 (v8.0) | — |
+| VRAM | 15,414 MiB | 15,414 MiB | — |
+| Quality | 100% acct, 4/5 coding | 100% acct, 4/5 coding | — |
+
+#### Other Models
+| Model | Engine | pp512 / pp1024 | tg | VRAM |
+|---|---|---:|---:|---:|
+| LFM3-Omni-2B | m6000-opt (v3) | pp1024=1521 | 105.1 | 6,504 MiB |
+| nomic-embed-text-v1.5 | build-m6000 | pp512=12847 | — | 608 MiB |
+| MiniCPM5-15B | GM200 (v7) | pp512=248.65 | 69.95 (v8) / 67.4 (v7.1) | 9,071 MiB |
+| MiniCPM5-2B | GM200 (v7) | pp512=891.0 | 75.4 | 1,769 MiB |
+
+#### Stage-by-Stage A/B Summary (Qwen4-TableFree)
+| Stage | pp512 | pp2048 | pp4096 | tg128 |
+|---|---:|---:|---:|---:|
+| v7.1 baseline | 450.50 | 442.91 | 428.25 | 40.89 |
+| Stage 0 (GDN_CHUNK + ub=2048) | 462.25 | 529.45 | 509.10 | 40.97 |
+| Stage 1 (9 patches) | 476.31 | 538.92 | 514.89 | 40.98 |
+| Stage 2 (WY kernel) | 463.67 | 518.60 | — | 40.2 |
+| Stage 3 (planar IQ3_XXS) | 480.61 | — | — | — |
+
+---
+
+### Build Instructions (sm_52)
+
+```bash
+# Clone
+git clone https://github.com/picaso1-cloud/llama.cpp-m6000.git
+cd llama.cpp-m6000
+git checkout m6000-gm200-v8-prefill
+
+# Build (CUDA 12.6, sm_52)
+mkdir -p build-gm200-v8 && cd build-gm200-v8
+cmake .. -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=52 \
+  -DGGML_CUDA_FA=ON \
+  -DGGML_CUDA_F16=ON \
+  -DGGML_CUDA_GRAPHS=ON
+make -j$(nproc) llama-server llama-bench
+
+# Build for CPU-only (m6000-opt, no CUDA)
+# mkdir build-m6000 && cd build-m6000
+# cmake .. -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF
+# make -j$(nproc) llama-server
+```
+
+### Production Flags & Environment
+
+#### Qwen4 (GM200 v8, on-demand :8092)
+```bash
+# Environment
+export GGML_CUDA_SM52_WPR=auto
+export GGML_CUDA_GRAPH_SHAPE_KEY=1
+export GGML_CUDA_SM52_MMQ=4
+export GGML_CUDA_SM52_INDEXER_T4=1
+export GGML_CUDA_SM52_FAST_VHEAD=1
+export GGML_CUDA_SM52_GDN_CHUNK=1
+export GGML_CUDA_SM52_PLANAR_IQ3_XXS=1
+export LLAMA_MTP_DEV_STAGE=1
+export LLAMA_MTP_SKIP_POS0=1
+
+# Flags
+llama-server \
+  -m models/qwen4-tablefree/Qwen4-TableFree-Q3_K_XL.gguf \
+  -ngl 99 -fa on -c 16384 -np 1 \
+  -ctk q8_0 -ctv q8_0 \
+  --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-p-min 0.0 \
+  -b 2048 -ub 2048 \
+  --reasoning off --jinja
+```
+**Expected:** tg ~45.5 (MTP), prompt_ts ~75-82, accept ~76%, VRAM ~15.4 GiB
+
+#### LFM3 (m6000-opt v3, always-on :8091)
+```bash
+llama-server \
+  -m models/lfm3/LFM3-Omni-2B-Q8_0.gguf \
+  -ngl 99 -fa on -c 8192 -np 1 \
+  -ctk q8_0 -ctv q8_0 \
+  -b 512 -ub 512
+```
+**Expected:** tg ~105.1, pp1024 ~1521, VRAM ~6.5 GiB
+
+#### Embedding (build-m6000, always-on :8082)
+```bash
+llama-server \
+  -m models/nomic-embed-text-v1.5.Q8_0.gguf \
+  -ngl 99 -fa on -c 2048 -np 1 \
+  --embedding
+```
+**Expected:** pp512 ~12847, VRAM ~608 MiB
+
+#### MiniCPM5 (GM200 v8, on-demand :8094)
+```bash
+llama-server \
+  -m models/openbmb/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
+  -ngl 99 -fa on -c 16384 -np 1 \
+  -ctk q8_0 -ctv q8_0 \
+  -b 2048 -ub 2048
+```
+**Expected:** tg ~70.0, pp512 ~248.65, VRAM ~9.1 GiB
+
+---
+
+### Test & Quality Gates
+
+```bash
+# Backend ops (full suite)
+./build-gm200-v8/bin/test-backend-ops
+
+# Gated DeltaNet (subset)
+./build-gm200-v8/bin/test-backend-ops --filter GATED_DELTA_NET
+
+# Numerical check
+./build-gm200-v8/bin/llama-cli -m model.gguf -p "The capital of France is" -n 5
+# Expected: "Paris"
+
+# cuobjdump audit (no spills)
+/usr/local/cuda-12.6/bin/cuobjdump --dump-resource-usage build-gm200-v8/bin/libggml-cuda.so | grep -E 'STACK|LOCAL' | sort -u
+# Expected: STACK:0, LOCAL:0
+```
+
+---
+
+### Co-Host Combinations (24 GB VRAM)
+
+| Combo | Models | VRAM | Free | Status |
+|---|---|---:|---:|---|
+| A (lean + Qwen4) | LFM3 + nomic + lpcache + Qwen4 v8 | 19,114 MiB | 5,349 MiB | ✅ PASS |
+| B (lean + MiniCPM5) | LFM3 + nomic + lpcache + MiniCPM5 | 17,960 MiB | 6,505 MiB | ✅ PASS |
+
+---
+
+### License & Attribution
+
+| External Reference | License | Usage |
+|---|---|---|
+| shinbunbun/llama-cpp-p100-patches | MIT | 9 prefill patches |
+| BitMakerMan/Strata-maxwell-IQ3_s | MIT | Planar IQ3_XXS repack reference |
+| alesha-pro/Tundra | MIT | QSA query batching reference |
+| bpx03/QEngine | MIT | Parallel embedding gather reference |
+| lxe/inference-optimization | MIT | Sparse Flash Attention corpus |
+
+---
+
+### Links
+
+- **GitHub:** https://github.com/picaso1-cloud/llama.cpp-m6000
+- **Branch:** `m6000-gm200-v8-prefill` · **Tag:** `v8.0-m6000-prefill`
+- **Reports:** `~/m6000-lab/archive/reports/` (25 handoff reports)
+- **Research:** `~/m6000-lab/archive/misc/FUTURE_PLANNING_RESEARCH.md` + `IMPLEMENTATION_PLAN_MAGIC_KEYS.md`
+
+---
+
 ## Contributing
 
 - Contributors can open PRs
