@@ -176,10 +176,25 @@ static bool ggml_cuda_mmq_resolve_planar_iq3_xxs(
     }
     const bool p0 = ggml_cuda_planar_lookup(src0->data);
     if (!gate) {
+        if (!p0) {
+            // Try to repack on first encounter
+            if (ggml_cuda_planar_iq3_xxs_maybe_repack(src0, device, stream)) {
+                return true;
+            }
+        }
         return p0;
     }
     const bool pg = ggml_cuda_planar_lookup(gate->data);
     if (p0 == pg) {
+        if (!p0) {
+            // Both not planar: try to repack src0 and gate
+            if (ggml_cuda_planar_iq3_xxs_maybe_repack(src0, device, stream)) {
+                return true;
+            }
+            if (ggml_cuda_planar_iq3_xxs_maybe_repack(gate, device, stream)) {
+                return true;
+            }
+        }
         return p0;
     }
     if (!p0 && ggml_cuda_planar_iq3_xxs_maybe_repack(src0, device, stream)) {

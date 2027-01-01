@@ -1086,7 +1086,7 @@ std::atomic<uint64_t> g_planar_buf_seq{0};
 std::atomic<int> g_planar_buf_count{0};
 std::atomic<uintptr_t> g_planar_bufs[SM52_PLANAR_MAX_BUFS];
 std::atomic<int> g_planar_excluded_count{0};
-std::atomic<uint64_t> g_planar_stat_repack_q6{0}, g_planar_stat_repack_q8{0}, g_planar_stat_unrepack{0};
+std::atomic<uint64_t> g_planar_stat_repack_q6{0}, g_planar_stat_repack_q8{0}, g_planar_stat_repack_iq3_xxs{0}, g_planar_stat_unrepack{0};
 std::atomic<uint64_t> g_planar_stat_read_guard{0}, g_planar_stat_inv_hit{0}, g_planar_stat_excl_hit{0};
 
 static void sm52_planar_register_stats_once() {
@@ -1095,11 +1095,12 @@ static void sm52_planar_register_stats_once() {
         if (v && v[0] != '\0' && std::atoi(v) != 0) {
             std::atexit([]() {
                 fprintf(stderr,
-                    "[sm52-planar] entries=%d bufs=%d repack_q6=%llu repack_q8=%llu unrepack=%llu read_guard_hits=%llu inv_hits=%llu excl_hits=%llu\n",
+                    "[sm52-planar] entries=%d bufs=%d repack_q6=%llu repack_q8=%llu repack_iq3_xxs=%llu unrepack=%llu read_guard_hits=%llu inv_hits=%llu excl_hits=%llu\n",
                     g_planar_count.load(std::memory_order_relaxed),
                     g_planar_buf_count.load(std::memory_order_relaxed),
                     (unsigned long long) g_planar_stat_repack_q6.load(std::memory_order_relaxed),
                     (unsigned long long) g_planar_stat_repack_q8.load(std::memory_order_relaxed),
+                    (unsigned long long) g_planar_stat_repack_iq3_xxs.load(std::memory_order_relaxed),
                     (unsigned long long) g_planar_stat_unrepack.load(std::memory_order_relaxed),
                     (unsigned long long) g_planar_stat_read_guard.load(std::memory_order_relaxed),
                     (unsigned long long) g_planar_stat_inv_hit.load(std::memory_order_relaxed),
@@ -1796,7 +1797,10 @@ bool ggml_cuda_planar_q8_0_maybe_repack(const ggml_tensor * src0, int device, cu
 
 bool ggml_cuda_planar_iq3_xxs_enabled() {
     static const bool enabled = []() {
-        const char * v = std::getenv("GGML_CUDA_SM52_PLANAR_IQ3XXS");
+        const char * v = std::getenv("GGML_CUDA_SM52_PLANAR_IQ3_XXS");
+        if (v == nullptr || v[0] == '\0') {
+            v = std::getenv("GGML_CUDA_SM52_PLANAR_IQ3XXS");
+        }
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     return enabled;
@@ -1807,7 +1811,7 @@ bool ggml_cuda_planar_iq3_xxs_maybe_repack(const ggml_tensor * src0, int device,
         return false;
     }
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_VOLTA) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_VOLTA) {
         return false;
     }
     const ggml_tensor * root = src0->view_src ? src0->view_src : src0;
@@ -1815,10 +1819,10 @@ bool ggml_cuda_planar_iq3_xxs_maybe_repack(const ggml_tensor * src0, int device,
         ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         return false;
     }
-    if (root->ne[2] != 1 || root->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1) {
+    if (root->ne[3] != 1 || src0->ne[3] != 1) {
         return false;
     }
-    if (root->ne[0] <= 0 || (root->ne[0] % 2048) != 0 || root->ne[1] < 1) {
+    if (root->ne[0] <= 0 || (root->ne[0] % 512) != 0 || root->ne[1] < 1) {
         return false;
     }
     const int nb = (int) (root->ne[0] / QK_K);
@@ -1827,6 +1831,9 @@ bool ggml_cuda_planar_iq3_xxs_maybe_repack(const ggml_tensor * src0, int device,
         return false;
     }
     if (src0->ne[0] != root->ne[0] || src0->nb[1] != root->nb[1] || src0->nb[1] != (size_t) nb * 98) {
+        return false;
+    }
+    if (root->ne[2] > 1 && (src0->nb[2] != root->nb[2] || (src0->nb[2] % row_bytes) != 0)) {
         return false;
     }
     const uintptr_t root_addr = (uintptr_t) root->data;
@@ -1839,6 +1846,17 @@ bool ggml_cuda_planar_iq3_xxs_maybe_repack(const ggml_tensor * src0, int device,
         return false;
     }
 
+    // Never launch an in-place repack kernel during CUDA graph capture
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess && capture_status != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+
+    const int64_t total_rows = root->ne[1] * root->ne[2];
+    if (total_rows <= 0 || total_rows > INT32_MAX) {
+        return false;
+    }
+
     std::lock_guard<std::mutex> lock(g_planar_mutex);
     if (sm52_planar_is_excluded_locked(root->buffer, root_addr, root_addr + root_nbytes)) {
         return false;
@@ -1848,8 +1866,9 @@ bool ggml_cuda_planar_iq3_xxs_maybe_repack(const ggml_tensor * src0, int device,
     }
 
     sm52_planar_register_stats_once();
-    sm52_repack_iq3_xxs_per_row_kernel<<<(unsigned) root->ne[1], 128, row_bytes, stream>>>(
-        (uint8_t *) root->data, nb, (int) root->ne[1]);
+    g_planar_stat_repack_iq3_xxs.fetch_add(1, std::memory_order_relaxed);
+    sm52_repack_iq3_xxs_per_row_kernel<<<(unsigned) total_rows, 128, row_bytes, stream>>>(
+        (uint8_t *) root->data, nb, (int) total_rows);
     CUDA_CHECK(cudaGetLastError());
 
     ggml_cuda_planar_entry e;
@@ -1858,7 +1877,7 @@ bool ggml_cuda_planar_iq3_xxs_maybe_repack(const ggml_tensor * src0, int device,
     e.end        = root_addr + root_nbytes;
     e.type       = GGML_TYPE_IQ3_XXS;
     e.nb         = nb;
-    e.nrows      = (int) root->ne[1];
+    e.nrows      = (int) total_rows;
     e.group_rows = 1;
     e.device     = device;
     sm52_planar_insert_sorted_locked(e);
