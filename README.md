@@ -27,7 +27,7 @@ A **100% MIT / commercial-safe** fork of [`ggml-org/llama.cpp`](https://github.c
 |---|---:|---|---:|---:|---:|---:|---|
 | **Qwen4-TableFree-Q3_K_XL** (35B-A3B MoE) | 15.5 GB | `IQ3_XXS` | **473.0** | **535.0** | **512.3** | **42.09** | **`49.9 tg`** (`MTP n=1`, 70.3% acc) · **`50.3 tg`** (`MTP n=2`, 61.1% acc) |
 | **Qwen3.6-35B-A3B** (MoE) | 14.3 GB | `IQ3_S` | **491.4** | **525.2** | — | **47.10** | MTP-capable |
-| **MiniCPM5-15B-A2.5B** (MoE) | 9.1 GB | `Q4_K_M` | **248.4** | **338.7** | — | **69.10** | Fast mid-size MoE |
+| **MiniCPM5-15B-A2.5B** (MoE) | 9.1 GB | `Q4_K_M` | **368.5** | **525.3** | — | **69.49** | `GGML_CUDA_SM52_MMQ=0` (**+54.1%** `pp2048` vs `MMQ=4`; `529.7` w/ unary-mul fuse) |
 | **LFM3-Omni-2B** (Hybrid) | 1.7 GB | `Q8_0` | **1,342.3** | **1,492.2** | — | **102.28** | Always-on orchestrator |
 | **nomic-embed-text-v1.5** (Embed) | 139 MB | `Q8_0` | **13,425.2** | — | — | — | **`3.80×`** vs baseline (`3,533`) |
 | **Neutrino-2** (Dense) | 17.4 GB | `Q5_0` | **242.9** | — | — | **27.58** | Dense Q5_0 |
@@ -79,13 +79,15 @@ GGML_CUDA_SM52_PLANAR_IQ3_XXS=1 \
 ```
 *(Use `--spec-draft-n-max 2` for `50.3 tg` on echo-heavy/coding workloads, or `n-max 1` for `49.9 tg` with `70.3%` acceptance on JSON-schema accounting workloads.)*
 
-### MiniCPM5-15B-A2.5B (`Q4_K_M`) — **`69.1 tg`, `339 pp2048`**
+### MiniCPM5-15B-A2.5B (`Q4_K_M`, 160 experts / top-16) — **`69.5 tg`, `525–530 pp2048`**
 ```bash
+GGML_CUDA_SM52_MMQ=0 \
 ./build-m6000/bin/llama-server \
   -m MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
   -ngl 99 -fa on -c 16384 -np 1 \
   -b 2048 -ub 2048 -ctk q8_0 -ctv q8_0 -bs --jinja
 ```
+*(Setting `GGML_CUDA_SM52_MMQ=0` routes MiniCPM5's dense `top-16/160` MoE prefill to Maxwell's `7.07 TFLOPS` FP32 `cuBLAS SGEMM`, boosting `pp512` by **+47.7%** and `pp2048` by **+54.1%** with zero decode loss. Optionally add `GGML_CUDA_FUSE_UNARY_MUL_SLICES=1` for `529.7 pp2048`.)*
 
 ### LFM3-Omni-2B (`Q8_0`) — **`102–105 tg`, `1,492 pp2048`**
 ```bash
@@ -111,7 +113,7 @@ GGML_CUDA_SM52_PLANAR_IQ3_XXS=1 \
 | `GGML_CUDA_SM52_PLANAR_IQ3_XXS` | `0` (set `=1` for `IQ3_XXS`) | In-place 3D MoE planar `[qs][d]` repack for `IQ3_XXS` (`MMQ` + `MMVQ` + `iq3xxs_grid_smem`) |
 | `LLAMA_GRAPH_SLOTS` | `1` (baked ON for MTP) | Per-shape `(n_tokens <= 8, has_outputs)` scheduler + CUDA graph cache in MTP context (`=0` to disable) |
 | `GGML_CUDA_SM52_GDN_CHUNK` | `1` (baked ON) | Chunked `sm_52` Gated-DeltaNet autoregressive kernel (`+3.6%` `pp2048`) |
-| `GGML_CUDA_SM52_MMQ` | `4` (baked ON) | Hybrid `sm_52` MMQ/cuBLAS dispatch |
+| `GGML_CUDA_SM52_MMQ` | `4` (baked ON; use `=0` for high-activation `Q4_K` MoE like MiniCPM5) | Hybrid `sm_52` MMQ/cuBLAS dispatch (`4`: MoE+`ne11<=64` MMQ for 256-expert sparse MoE; `0`: full FP32 cuBLAS prefill for dense/high-activation MoE) |
 | `GGML_CUDA_SM52_WPR` | `auto` (baked ON) | Multi-warp-per-row `MMVQ` + hoisted `Q8_0` & 2-phase `batch_hoist<2..6>` |
 | `GGML_CUDA_GRAPH_SHAPE_KEY` | `1` (baked ON) | Shape-keyed CUDA graph caching |
 | `GGML_CUDA_SM52_SPARSE_FA` | `1` (baked ON) | Pre-Turing compact-mask sparse FlashAttention |
