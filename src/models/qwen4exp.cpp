@@ -849,7 +849,7 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
-        if (prefix_mask) {
+        if (prefix_mask && prefix_mask->buffer) {
             mctx->set_input_kpool_prefix_mask(prefix_mask, ubatch);
         }
     }
