@@ -295,6 +295,11 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // make the scheduler and the previous graphs of the slot for this batch shape current, or the main ones if it has no slot
+    void graph_slot_select(uint32_t n_tokens, bool has_outputs);
+    void graph_slot_reset();
+    void graph_slots_clear();
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -465,6 +470,18 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // The MTP context alternates between a few small batch shapes. Each shape keeps its own graph, so it is not rebuilt.
+    struct graph_slot {
+        // hold the main state while the slot is current
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result *                  gf_res_prev_active = nullptr;
+    };
+
+    std::map<std::pair<uint32_t, bool>, graph_slot> graph_slots; // key: n_tokens, has outputs
+    graph_slot * graph_slot_cur     = nullptr;
+    bool         graph_slots_enable = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

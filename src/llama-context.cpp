@@ -393,6 +393,13 @@ llama_context::llama_context(
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
+
+        const bool has_meta = std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [](ggml_backend_t b) {
+            return b != nullptr && std::strncmp(ggml_backend_name(b), "Meta", 4) == 0;
+        });
+        const char * LLAMA_GRAPH_SLOTS = getenv("LLAMA_GRAPH_SLOTS");
+        graph_slots_enable = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !graph_reuse_disable && !has_meta &&
+                             (LLAMA_GRAPH_SLOTS == nullptr || atoi(LLAMA_GRAPH_SLOTS) != 0);
     }
 
     {
@@ -634,6 +641,8 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    graph_slots_clear();
+
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
 
@@ -808,6 +817,8 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+
+    graph_slots_clear();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1063,6 +1074,9 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        for (auto & [_, slot] : graph_slots) {
+            slot.gf_res_prev_active = nullptr;
+        }
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1955,6 +1969,47 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::graph_slot_reset() {
+    if (graph_slot_cur == nullptr) {
+        return;
+    }
+    std::swap(sched,              graph_slot_cur->sched);
+    std::swap(gf_res_prev,        graph_slot_cur->gf_res_prev);
+    std::swap(gf_res_prev_active, graph_slot_cur->gf_res_prev_active);
+    graph_slot_cur = nullptr;
+}
+
+void llama_context::graph_slots_clear() {
+    graph_slot_reset();
+    graph_slots.clear();
+}
+
+void llama_context::graph_slot_select(uint32_t n_tokens, bool has_outputs) {
+    constexpr uint32_t n_tokens_max = 8;
+
+    graph_slot_reset();
+
+    if (!graph_slots_enable || n_tokens > n_tokens_max || cparams.pipeline_parallel || cparams.cb_eval || moe_cache) {
+        return;
+    }
+
+    auto it = graph_slots.find({n_tokens, has_outputs});
+    if (it == graph_slots.end()) {
+        graph_slot slot;
+        slot.sched.reset(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), sched_params_cur.max_nodes, false, cparams.op_offload));
+        for (auto & res : slot.gf_res_prev) {
+            res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+        it = graph_slots.emplace(std::make_pair(n_tokens, has_outputs), std::move(slot)).first;
+    }
+
+    graph_slot_cur = &it->second;
+    std::swap(sched,              graph_slot_cur->sched);
+    std::swap(gf_res_prev,        graph_slot_cur->gf_res_prev);
+    std::swap(gf_res_prev_active, graph_slot_cur->gf_res_prev_active);
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2414,6 +2469,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     sched_reserve();
 
+    // the code outside of decode only uses the main scheduler
+    struct graph_slot_guard {
+        llama_context & lctx;
+        ~graph_slot_guard() { lctx.graph_slot_reset(); }
+    } slot_guard = { *this };
+
     bool did_optimize = false;
 
     // handle any pending shifts/copies
@@ -2543,6 +2604,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // needs to happen before the graph is built
             n_outputs = n_outputs_new;
         }
+
+        graph_slot_select(ubatch.n_tokens, n_outputs > 0);
 
         ggml_status status;
 
