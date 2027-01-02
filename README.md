@@ -1,4 +1,146 @@
-# llama.cpp
+# llama.cpp-m6000 — Maxwell `sm_52` (Quadro M6000 24 GB) Optimized Fork
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![CUDA](https://img.shields.io/badge/CUDA-12.6%20(sm__52)-76B900.svg)](#build-from-source)
+[![Release](https://img.shields.io/badge/production%20tag-v8.4--m6000--mtp-brightgreen.svg)](#benchmark-results)
+
+A **100% MIT / commercial-safe** fork of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) engineered specifically for **NVIDIA Maxwell `sm_52` (`GM200` / Quadro M6000 24 GB)** — bringing modern MoE, hybrid Gated-DeltaNet, FlashAttention, CUDA Graphs, and Multi-Token Prediction (MTP) workloads to peak throughput on pre-Pascal silicon (no native `dp4a`, no Tensor Cores, no fast FP16, `48 KiB` smem/CTA).
+
+> **Universal across architectures & quants:** ~90% of the kernel optimizations (`XMAD`/`VMAD` `dp4a`, `MMQ=4`, `WPR=auto`, `FAST_VHEAD`, `Sparse FA`, `GRAPH_SHAPE_KEY`, `Planar Q6_K`/`Q8_0`, `FUSE_GLU`, `INDEXER_T4`) accelerate **all** dense, MoE, hybrid, and embedding models across `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, and `IQ*` quants.
+
+---
+
+## Verified Hardware Baseline
+
+- **GPU:** NVIDIA Quadro M6000 24 GB (`GM200`, `sm_52`, 24 SMs / 3,072 cores, `7.07 TFLOPS` FP32, `290.1 GB/s` measured GDDR5, 250 W TDP cap, stock clocks — non-ECC GDDR5)
+- **Host:** AMD Ryzen 7 5700G, 62 GiB RAM, Ubuntu 24.04.5 LTS
+- **Driver / Toolkit:** NVIDIA R580 LTS (`580.196.07`), CUDA `12.6.85`
+- **Correctness Gates:** `test-backend-ops` `MUL_MAT 2883/2883 PASS` (`0 NaN`), `MUL_MAT_ID 1518/1518 PASS`, `GATED_DELTA_NET 94/94 PASS`, `cuobjdump` `STACK:0, LOCAL:0`
+
+---
+
+## Benchmark Results (`v8.4-m6000-mtp`)
+
+### 1. Multi-Model Matrix (`llama-bench`, `-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 -r 3`, 3-rep medians)
+
+| Model | Size | Quant | `pp512` | `pp2048` | `pp4096` | `tg128` (raw) | Speculative / Notes |
+|---|---:|---|---:|---:|---:|---:|---|
+| **Qwen4-TableFree-Q3_K_XL** (35B-A3B MoE) | 15.5 GB | `IQ3_XXS` | **473.0** | **535.0** | **512.3** | **42.09** | **`49.9 tg`** (`MTP n=1`, 70.3% acc) · **`50.3 tg`** (`MTP n=2`, 61.1% acc) |
+| **Qwen3.6-35B-A3B** (MoE) | 14.3 GB | `IQ3_S` | **491.4** | **525.2** | — | **47.10** | MTP-capable |
+| **MiniCPM5-15B-A2.5B** (MoE) | 9.1 GB | `Q4_K_M` | **248.4** | **338.7** | — | **69.10** | Fast mid-size MoE |
+| **LFM3-Omni-2B** (Hybrid) | 1.7 GB | `Q8_0` | **1,342.3** | **1,492.2** | — | **102.28** | Always-on orchestrator |
+| **nomic-embed-text-v1.5** (Embed) | 139 MB | `Q8_0` | **13,425.2** | — | — | — | **`3.80×`** vs baseline (`3,533`) |
+| **Neutrino-2** (Dense) | 17.4 GB | `Q5_0` | **242.9** | — | — | **27.58** | Dense Q5_0 |
+
+### 2. `Qwen4-TableFree-Q3_K_XL` Optimization Progression
+
+| Milestone | `pp512` | `pp2048` | `pp4096` | Raw `tg128` | `MTP` `tg` | Key Change |
+|---|---:|---:|---:|---:|---:|---|
+| Run #6 (`v3-m6000-xmad`) | `262.8` | — | — | — | `32.6` (`n=3`) | Initial XMAD `dp4a` fork |
+| `v7.1` (`gm200` turbo switches) | `450.5` | `442.9` | `428.3` | `40.89` | `45.5` (`n=1`) | `MMQ=4`, `FAST_VHEAD`, `INDEXER_T4`, `GRAPH_SHAPE_KEY` |
+| `v8.0-m6000-prefill` | `476.3` | `538.9` | `514.9` | `40.98` | `48.2` (`n=1`) | `-b 2048 -ub 2048`, `GDN_CHUNK=1`, 11 MIT pre-Turing patches |
+| `v8.2-m6000-planar-clean` | `473.0` | `535.0` | `512.3` | `42.09` | `48.8` (`n=1`) | 3D MoE Planar `IQ3_XXS` (`MMQ`+`MMVQ`), `iq3xxs_grid_smem`, MIT patch 54 |
+| **`v8.4-m6000-mtp` (LIVE)** | **`473.0`** | **`535.0`** | **`512.3`** | **`42.09`** | **`49.9` (`n=1`) / `50.3` (`n=2`)** | `qwen4exp` MTP `kv_only` skip + per-shape MTP `graph_slots` cache |
+
+---
+
+## Build From Source (`sm_52`)
+
+```bash
+git clone -b m6000-gm200-v8.4-mtp https://github.com/picaso1-cloud/llama.cpp-m6000.git
+cd llama.cpp-m6000
+
+cmake -B build-m6000 \
+  -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=52 \
+  -DGGML_CUDA_FA_QUANTS=all \
+  -DGGML_CUDA_CUB_3DOT2=ON \
+  -DGGML_CUDA_NCCL=OFF
+
+cmake --build build-m6000 -j$(nproc) --target llama-server llama-bench test-backend-ops
+```
+
+> **Note:** Always compile native `-DCMAKE_CUDA_ARCHITECTURES=52` (no PTX JIT fallback). `-DGGML_CUDA_CUB_3DOT2=ON` is required for stable `--backend-sampling` (`-bs`).
+
+---
+
+## Recommended Production Runtime Commands
+
+### Qwen4-35B-A3B (`IQ3_XXS` / `Q3_K_XL` + Embedded MTP) — **`49.9–50.3 tg`, `535 pp2048`**
+```bash
+GGML_CUDA_SM52_PLANAR_IQ3_XXS=1 \
+./build-m6000/bin/llama-server \
+  -m Qwen4-TableFree-Q3_K_XL.gguf \
+  -ngl 99 -fa on -c 16384 -np 1 \
+  -b 2048 -ub 2048 \
+  -ctk q8_0 -ctv q8_0 \
+  --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-p-min 0.0 \
+  -bs --reasoning off --jinja
+```
+*(Use `--spec-draft-n-max 2` for `50.3 tg` on echo-heavy/coding workloads, or `n-max 1` for `49.9 tg` with `70.3%` acceptance on JSON-schema accounting workloads.)*
+
+### MiniCPM5-15B-A2.5B (`Q4_K_M`) — **`69.1 tg`, `339 pp2048`**
+```bash
+./build-m6000/bin/llama-server \
+  -m MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
+  -ngl 99 -fa on -c 16384 -np 1 \
+  -b 2048 -ub 2048 -ctk q8_0 -ctv q8_0 -bs --jinja
+```
+
+### LFM3-Omni-2B (`Q8_0`) — **`102–105 tg`, `1,492 pp2048`**
+```bash
+./build-m6000/bin/llama-server \
+  -m LFM3-Omni-2B-Q8_0.gguf \
+  -ngl 99 -fa on -c 8192 -np 1 \
+  -b 2048 -ub 2048 -ctk q8_0 -ctv q8_0
+```
+
+### nomic-embed-text-v1.5 (`Q8_0`) — **`13,425 pp512`**
+```bash
+./build-m6000/bin/llama-server \
+  -m nomic-embed-text-v1.5.Q8_0.gguf \
+  -ngl 99 --embeddings --pooling mean -c 2048 -b 2048 -ub 2048
+```
+
+---
+
+## Tuning Knobs & Environment Variables
+
+| Env Var | Default | Purpose |
+|---|---|---|
+| `GGML_CUDA_SM52_PLANAR_IQ3_XXS` | `0` (set `=1` for `IQ3_XXS`) | In-place 3D MoE planar `[qs][d]` repack for `IQ3_XXS` (`MMQ` + `MMVQ` + `iq3xxs_grid_smem`) |
+| `LLAMA_GRAPH_SLOTS` | `1` (baked ON for MTP) | Per-shape `(n_tokens <= 8, has_outputs)` scheduler + CUDA graph cache in MTP context (`=0` to disable) |
+| `GGML_CUDA_SM52_GDN_CHUNK` | `1` (baked ON) | Chunked `sm_52` Gated-DeltaNet autoregressive kernel (`+3.6%` `pp2048`) |
+| `GGML_CUDA_SM52_MMQ` | `4` (baked ON) | Hybrid `sm_52` MMQ/cuBLAS dispatch |
+| `GGML_CUDA_SM52_WPR` | `auto` (baked ON) | Multi-warp-per-row `MMVQ` + hoisted `Q8_0` & 2-phase `batch_hoist<2..6>` |
+| `GGML_CUDA_GRAPH_SHAPE_KEY` | `1` (baked ON) | Shape-keyed CUDA graph caching |
+| `GGML_CUDA_SM52_SPARSE_FA` | `1` (baked ON) | Pre-Turing compact-mask sparse FlashAttention |
+| `GGML_CUDA_SM52_FAST_VHEAD` | `1` (baked ON) | Fast Maxwell `lm_head` path (LoRA-safe) |
+| `GGML_CUDA_SM52_INDEXER_T4` | `1` (baked ON) | Tuned QSA lightning indexer |
+| `GGML_CUDA_GDN_PROLOGUE_MAX_TOK` | `32` (pre-Turing) | Prevents per-warp RMS norm recomputation during long prompt ubatches (MIT patch 54) |
+| `GGML_CUDA_SM52_GDN_WY` | `0` (keep `0`) | Experimental FP32 FFMA WY DeltaNet (`94/94 PASS`, ~6% slower than `GDN_CHUNK=1` without Tensor Cores) |
+
+### Known Pitfalls (Do NOT Enable on `sm_52`)
+- **Never use `--fit on` with MTP** (known upstream model-load crash).
+- **Never use `-ctk iq4_nl -ctv iq4_nl`** (`~5×` prefill regression / `pp4096` timeout on Maxwell; use `q8_0/q8_0` or `q4_0/q4_0` for VRAM savings).
+- **Do not use `ngram-mod` on JSON-schema / tool-call workloads** (acceptance collapses inside escaped JSON).
+- **Do not use `DFlash2` on `sm_52` with `IQ3_XXS` targets** (measured `12.2–34.5 tg` vs `MTP n=1`'s `49.9 tg` due to BF16→IQ3 hidden-state shift and no Tensor Cores).
+- **Do not overclock non-ECC GDDR5** (risk of silent bit-flips at long context).
+
+---
+
+## Key Optimizations & MIT Attribution
+
+| Source | License | Contribution |
+|---|---|---|
+| [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) | MIT | Upstream base + `DFlash2` PRs (`#34431`, `#33695`, `#34791`) |
+| [`shinbunbun/llama-cpp-p100-patches`](https://github.com/shinbunbun/llama-cpp-p100-patches) | MIT | 12 pre-Turing prefill/decode patches (`14, 15, 21, 28, 29, 34, 37, 38, 42, 47, 54, 68, 72`) |
+| [`miminashi/llama.cpp-m10`](https://github.com/miminashi/llama.cpp-m10) | MIT | `qwen4exp` MTP `kv_only` fast-path (`9465403f`) + per-shape MTP `graph_slots` (`e711d07d`, `6a359453`) |
+| `gm200-r28` / Maxwell community | MIT | `XMAD`/`VMAD` `dp4a`, `WPR=auto`, `MMQ=4`, `Planar Q6_K`/`Q8_0`/`IQ3_XXS`, `FAST_VHEAD`, `Sparse FA` |
+
+---
+
+# Upstream `llama.cpp` Documentation
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
