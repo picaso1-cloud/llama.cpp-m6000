@@ -22,8 +22,30 @@
 #include "topk-moe.cuh"
 #include "unary.cuh"
 
+#include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+
+static bool ggml_cuda_env_flag(const char * name) {
+    const char * v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+static int ggml_cuda_env_int(const char * name, int def) {
+    const char * v = std::getenv(name);
+    return (v != nullptr && v[0] != '\0') ? std::atoi(v) : def;
+}
+
+static bool ggml_cuda_disable_fuse_ssm_conv_state() {
+    static const bool v = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSE_SSM_CONV_STATE");
+    return v;
+}
+
+static bool ggml_cuda_disable_fuse_gdn_prologue() {
+    static const bool v = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSE_GDN_PROLOGUE");
+    return v;
+}
 
 static __global__ void k_scale_view_silu_256_f32(
         const float * src,
@@ -2995,7 +3017,8 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
         moved.push_back(idx);
     }
 
-    if (ggml_cuda_gather_nodes(cgraph, moved, end, ggml_cuda_view_root(cpy->src[1]))) {
+    // x is only kept where the fusion fires, on a prompt ubatch it would grow the compute buffer by the size of x
+    if (ggml_cuda_gather_nodes(cgraph, moved, end, ggml_cuda_view_root(cpy->src[1])) && silu->ne[1] <= 32) {
         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), silu);
     }
 }
@@ -3070,6 +3093,14 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     const int64_t H        = v->ne[1];
     const int64_t n_tokens = v->ne[2];
     const int64_t n_seqs   = v->ne[3];
+
+    // without the chunked kernel (pre-Turing) a prompt ubatch would recompute the norms in every warp of every token
+    static const int max_tok_pre_turing = ggml_cuda_env_int("GGML_CUDA_GDN_PROLOGUE_MAX_TOK", 32);
+    static const int max_tok_turing     = ggml_cuda_env_int("GGML_CUDA_GDN_PROLOGUE_MAX_TOK", INT_MAX);
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (n_tokens > (cc < GGML_CUDA_CC_TURING ? max_tok_pre_turing : max_tok_turing)) {
+        return 0;
+    }
 
     for (int j = 0; j < n; ++j) {
         if (nd[j]->type != GGML_TYPE_F32) {
@@ -3292,19 +3323,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
-    if (node->op == GGML_OP_GET_ROWS) {
+    if (node->op == GGML_OP_GET_ROWS && !ggml_cuda_disable_fuse_ssm_conv_state()) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
 
-    if (node->op == GGML_OP_CONCAT) {
+    if (node->op == GGML_OP_CONCAT && !ggml_cuda_disable_fuse_ssm_conv_state()) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
 
-    if (node->op == GGML_OP_RMS_NORM) {
+    if (node->op == GGML_OP_RMS_NORM && !ggml_cuda_disable_fuse_gdn_prologue()) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
             return n;
         }
@@ -4248,8 +4279,12 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
     ggml_cuda_set_device(cuda_ctx->device);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
-        ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+        if (!ggml_cuda_disable_fuse_ssm_conv_state()) {
+            ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
+        }
+        if (!ggml_cuda_disable_fuse_gdn_prologue()) {
+            ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+        }
     }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
