@@ -1366,8 +1366,8 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1_planar(
     const int row_block_offset, const int nb_row, const int kbx_in_row, const int iqs) {
 
     const uint8_t  * row_base = (const uint8_t *) vbq + (size_t) row_block_offset * sizeof(block_iq3_xxs);
-    const uint32_t * qs_ptr   = (const uint32_t *) (row_base + (size_t) kbx_in_row * 96);
-    const half     * d_ptr    = (const half *)     (row_base + (size_t) nb_row * 96);
+    const uint32_t * qs_ptr   = (const uint32_t *) (row_base + (uint32_t) kbx_in_row * 96u);
+    const half     * d_ptr    = (const half *)     (row_base + (uint32_t) nb_row * 96u);
 
     const int2 q3_packed = make_int2((int) __ldg(qs_ptr + iqs), (int) __ldg(qs_ptr + iqs + 1));
     const uint8_t * q3   = (const uint8_t *) &q3_packed;

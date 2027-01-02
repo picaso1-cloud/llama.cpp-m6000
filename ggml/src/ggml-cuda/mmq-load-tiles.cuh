@@ -1642,13 +1642,13 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const int block_idx = kb0 + i*stride;  // block offset within row
-        const uint8_t * qs_ptr = (const uint8_t *) x + block_idx * 96;
-        const ggml_half * d_ptr = (const ggml_half *) (x + d_off) + block_idx;
+        const uint8_t * row_ptr = (const uint8_t *) x + (size_t) i * ((size_t) nb * 98);
+        const uint32_t * qs_ptr = (const uint32_t *) (row_ptr + (uint32_t) kb0 * 96u);
+        const ggml_half * d_ptr = (const ggml_half *) (row_ptr + d_off) + kb0;
 
-        const int2 q3_packed = make_int2(get_int_b2(qs_ptr, 2*kqsx+0), get_int_b2(qs_ptr, 2*kqsx+1));
+        const int2 q3_packed = make_int2((int) __ldg(qs_ptr + 2*kqsx + 0), (int) __ldg(qs_ptr + 2*kqsx + 1));
         const uint8_t * q3 = (const uint8_t *) &q3_packed;
-        const uint32_t aux32 = get_int_b2(qs_ptr, QK_K/16 + kqsx);
+        const uint32_t aux32 = __ldg(qs_ptr + QK_K/16 + kqsx);
 
 #pragma unroll
         for (int l = 0; l < QR3_XXS; ++l) {
