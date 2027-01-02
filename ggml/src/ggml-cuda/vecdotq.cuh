@@ -1299,6 +1299,21 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
 #define VDR_IQ3_XXS_Q8_1_MMVQ 2
 #define VDR_IQ3_XXS_Q8_1_MMQ  2
 
+// Lanes with divergent indices replay a global/const load of iq3xxs_grid; CTA shared memory avoids serialization.
+// Every kernel that reaches vec_dot_iq3_xxs_q8_1(_planar) MUST call iq3xxs_grid_smem_init() before any early return.
+static __device__ __forceinline__ uint32_t * iq3xxs_grid_smem() {
+    __shared__ uint32_t s_grid[256];
+    return s_grid;
+}
+
+static __device__ __forceinline__ void iq3xxs_grid_smem_init(const int tid, const int nthreads) {
+    uint32_t * s_grid = iq3xxs_grid_smem();
+    for (int i = tid; i < 256; i += nthreads) {
+        s_grid[i] = iq3xxs_grid[i];
+    }
+    __syncthreads();
+}
+
 static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1308,10 +1323,12 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     const uint8_t * q3 = (const uint8_t *) &q3_packed;
     const uint32_t aux32 = get_int_b2(bq3->qs, QK_K/16 + iqs/2);
 
+    const uint32_t * s_grid = iq3xxs_grid_smem();
+
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
+        const int2 grid_pos = make_int2(s_grid[q3[l0 + 0]], s_grid[q3[l0 + 1]]);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
         const uint32_t s8 = sm52_unpack_ksigns_raw(aux32 >> (7*l0/2));
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
@@ -1339,6 +1356,56 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     const int ls = aux32 >> 28;
     sumi = (ls*sumi + sumi/2)/2;
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds);
+    return d * sumi;
+}
+
+// Planar IQ3_XXS dot product: each row of nb_row blocks is stored in-place as [qs: nb_row*96 B][d: nb_row*2 B].
+// Requires nb_row % 2 == 0 (ne0 % 512 == 0) so row_bytes = nb_row * 98 is 4-byte aligned and every qs word is 4B-aligned.
+static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1_planar(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
+    const int row_block_offset, const int nb_row, const int kbx_in_row, const int iqs) {
+
+    const uint8_t  * row_base = (const uint8_t *) vbq + (size_t) row_block_offset * sizeof(block_iq3_xxs);
+    const uint32_t * qs_ptr   = (const uint32_t *) (row_base + (size_t) kbx_in_row * 96);
+    const half     * d_ptr    = (const half *)     (row_base + (size_t) nb_row * 96);
+
+    const int2 q3_packed = make_int2((int) __ldg(qs_ptr + iqs), (int) __ldg(qs_ptr + iqs + 1));
+    const uint8_t * q3   = (const uint8_t *) &q3_packed;
+    const uint32_t aux32 = __ldg(qs_ptr + QK_K/16 + iqs/2);
+
+    const uint32_t * s_grid = iq3xxs_grid_smem();
+
+    int sumi = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int2 grid_pos = make_int2(s_grid[q3[l0 + 0]], s_grid[q3[l0 + 1]]);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+        const uint32_t s8 = sm52_unpack_ksigns_raw(aux32 >> (7*l0/2));
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
+        sumi = sm52_iq_dp4a_signed((uint32_t)grid_pos.x, s8,      (uint32_t)u0, sumi);
+        sumi = sm52_iq_dp4a_signed((uint32_t)grid_pos.y, s8 >> 4, (uint32_t)u1, sumi);
+#else
+        const uint32_t signs = unpack_ksigns(aux32 >> (7*l0/2));
+
+        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+        const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
+
+        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+        const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+
+        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
+
+        sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
+        sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
+#endif
+    }
+
+    const int ls = aux32 >> 28;
+    sumi = (ls*sumi + sumi/2)/2;
+    const float d = __half2float(__ldg(d_ptr + kbx_in_row)) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
 }
 

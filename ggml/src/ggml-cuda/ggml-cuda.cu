@@ -1395,6 +1395,11 @@ static void sm52_planar_repack_entry_locked(const ggml_cuda_planar_entry & e, in
         sm52_repack_q8_0_per_row_kernel<<<(unsigned) e.nrows, 128, row_bytes, stream>>>(
             (uint8_t *) e.base, e.nb, e.nrows);
         CUDA_CHECK(cudaGetLastError());
+    } else if (e.type == GGML_TYPE_IQ3_XXS) {
+        const size_t row_bytes = (size_t) e.nb * sizeof(block_iq3_xxs);
+        sm52_repack_iq3_xxs_per_row_kernel<<<(unsigned) e.nrows, 128, row_bytes, stream>>>(
+            (uint8_t *) e.base, e.nb, e.nrows);
+        CUDA_CHECK(cudaGetLastError());
     }
 }
 
@@ -1409,6 +1414,11 @@ static void sm52_planar_unrepack_entry_locked(const ggml_cuda_planar_entry & e, 
     } else if (e.type == GGML_TYPE_Q8_0) {
         const size_t row_bytes = (size_t) e.nb * sizeof(block_q8_0);
         sm52_unrepack_q8_0_per_row_kernel<<<(unsigned) e.nrows, 128, row_bytes, stream>>>(
+            (uint8_t *) e.base, e.nb, e.nrows);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (e.type == GGML_TYPE_IQ3_XXS) {
+        const size_t row_bytes = (size_t) e.nb * sizeof(block_iq3_xxs);
+        sm52_unrepack_iq3_xxs_per_row_kernel<<<(unsigned) e.nrows, 128, row_bytes, stream>>>(
             (uint8_t *) e.base, e.nb, e.nrows);
         CUDA_CHECK(cudaGetLastError());
     }
